@@ -1,0 +1,28 @@
+# MoneyForward Reconciler
+
+A Tampermonkey userscript for reconciling [MoneyForward ME](https://moneyforward.com/) transactions against a Beancount ledger. It does not read or modify the ledger itself.
+
+## Install
+
+1. Install [Tampermonkey](https://www.tampermonkey.net/).
+2. Open [**Install MoneyForward Reconciler**](https://raw.githubusercontent.com/papageno/moneyforward-reconciler/main/moneyforward-reconciler.user.js) and confirm the installation. Disable any older copy or memo-highlighting script to avoid conflicts.
+3. Reload MoneyForward ME. Tampermonkey checks GitHub's `main` branch for newer versions according to its update settings.
+
+No build or runtime dependencies are required.
+
+## Features
+
+- **Cash flow and individual account histories:** Highlights unreconciled transactions in light orange, adds a memo flag toggle, and starts with oldest-first date sorting. Native column sorting and filtering still work. Adjacent visible rows with the same date share a date cell where the date is not individually editable.
+- **Cash flow only:** Optionally group transactions by financial account, with transfers grouped by their source account. Groups are collapsible and enabled by default. Sorting works within each group, and you can switch back to the flat view at any time.
+
+## Using the memo flag
+
+The script treats the MoneyForward **メモ** column as a Beancount flag: only an exact `*` counts as reconciled. The toggle writes `*` over any existing memo, or clears the memo when it already contains `*`. Direct editing is disabled in memo cells that have a toggle. **Do not use the toggle on a row whose memo you want to keep.**
+
+Each activation saves only that transaction through MoneyForward's native memo handler. There are no background writes, bulk changes, automatic retries, or ledger uploads. If a save cannot be confirmed, reload the page and check the memo before trying again.
+
+## Compatibility
+
+The script targets `moneyforward.com/cf` and `moneyforward.com/accounts/show/*` and depends on MoneyForward's current table and editor markup. It only sorts and groups rows already loaded by the site. Missing account information goes into a fallback group; imported accounts with identical full account labels may be indistinguishable if the site does not expose separate IDs.
+
+See [developer notes](CONTRIBUTING.md) for isolated testing. When filing an issue, omit transaction descriptions, account details, cookies, and other personal data from screenshots or logs.

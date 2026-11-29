@@ -1,0 +1,362 @@
+// Isolated browser test. See CONTRIBUTING.md for setup. No authenticated profile or live traffic.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
+const require = createRequire(resolve(process.env.MFR_TEST_DEPS ?? '.', 'package.json'));
+const { chromium } = require('playwright-core');
+const jquery = require.resolve('jquery/dist/jquery.js');
+const script = new URL('./moneyforward-reconciler.user.js', import.meta.url).pathname;
+const tableJs = process.env.MFR_TABLE_JS;
+const editorJs = process.env.MFR_EDITOR_JS;
+assert(tableJs && editorJs, 'Set MFR_TABLE_JS and MFR_EDITOR_JS to the local public asset files.');
+const root = 'http://mfr.test';
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH, args: ['--disable-background-networking'] });
+const context = await browser.newContext({ serviceWorkers: 'block' });
+const page = await context.newPage();
+const errors = [];
+page.on('pageerror', e => errors.push(e.message));
+const writes = [];
+const scenarios = [];
+const blocked = [];
+
+function row(id, date, amount, account, memo, type = 'ordinary') {
+    const label = account.split('から')[0];
+    const classes = type === 'transfer' ? 'calc' : type === 'manual' ? 'sub_account_id_hash form-switch-td calc' : 'note calc';
+    const content = type === 'transfer' ? '<div class="transfer_account_box">表示順は不明</div>' :
+        type === 'manual' ? `<div class="noform"><span>${account}</span></div><div class="form hide"><select class="v_sub_account_id_hash"><option value="fixture-account-${id}">${account}（テスト）</option></select></div>` :
+            label.slice(0, 2);
+    return `<tr id="js-transaction-${id}" class="transaction_list js-cf-edit-container ${type === 'transfer' ? 'mf-grayout' : 'target-active'}"><td><form action="/cf/update" method="post">
+      <input name="user_asset_act[id]" type="hidden" value="${id}">
+      <input name="user_asset_act[table_name]" type="hidden" value="fixture">
+      <input name="user_asset_act[memo]" class="js-form-field-memo" value="${memo}">
+      <input name="user_asset_act[is_target]" id="user_asset_act_is_target" value="1">
+      <input name="user_asset_act[large_category_id]" id="user_asset_act_large_category_id" value="12"></form></td>
+      <td class="date" data-table-sortable-value="2026/02/${date}-${id}"><div><span>${date}</span></div></td><td class="content"><div><span>明細${id}</span></div></td>
+      <td class="amount"><div><span>${amount}</span></div></td><td class="${classes}" data-original-title="${account}">${content}</td>
+      <td class="lctg">${id % 2 ? '食費' : '現金'}</td><td class="mctg">分類</td>
+      <td class="memo form-switch-td"><div class="noform"><span>${memo}</span><i class="icon-pencil"></i></div>
+      <div class="form hide"><input class="v_memo" name="user_asset_act[memo]" value="${memo}"></div></td>
+      <td class="calc">${type === 'transfer' ? '<i class="js-switch-transfer onchange"></i>' : ''}</td><td class="delete"></td></tr>`;
+}
+const initial = [row(1, '06', 40, '東京銀行 支店A', ' *'), row(2, '02', 90, 'あおい銀行', '*'),
+    row(3, '03', 30, '東京銀行 支店Aからあおい銀行への振替', '', 'transfer'),
+    row(4, '10', 40, 'あおい銀行', ''), row(5, '01', 5, '方向なし', '', 'transfer'),
+    row(6, '07', 19, '同名', '', 'manual'), row(7, '08', 18, '同名', '', 'manual')].join('');
+const table = body => `<table class="table table-autosort:1 table-autosort table-autofilter" id="cf-detail-table"><thead><tr>
+   <th>対象</th><th class="date table-sortable:string">日付</th><th class="note table-sortable:string">内容</th>
+   <th class="amnt table-sortable:numeric">金額</th><th class="serv table-sortable:string">保有金融機関</th>
+   <th class="lctg table-filterable">大項目</th><th>中項目</th><th>メモ</th><th>振替</th><th>削除</th></tr></thead>
+   <tbody class="list_body">${body}</tbody></table>`;
+const html = `<!doctype html><meta charset="utf-8"><style>
+    .hide,.js-saving,.js-saved{display:none}td{min-width:55px}#cf-detail-table th{text-align:center!important}
+    [data-icon]::before{content:attr(data-icon)} #cf-detail-table td.memo{padding:4px!important}
+    .icon-pencil{float:right;width:10px;height:10px}
+    .table-hover tbody tr:hover>td{background-color:#f5f5f5}
+    .mf-grayout,.mf-grayout *,.mf-grayout i{background:#f8f9f9;color:#b9b9b9}
+    </style>
+    <main id="main-container"><div class="js-saving">保存中</div><div class="js-saved">保存済み</div>
+    <div id="daily-info-contents"><div class="ttl_genyokinbreak_table">${table(initial)}</div></div></main>`;
+await context.route('**/*', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.origin === root && ['/cf', '/accounts/show/fixture'].includes(url.pathname) && request.method() === 'GET') {
+        return route.fulfill({ contentType: 'text/html; charset=utf-8', body: html });
+    }
+    if (url.origin === root && url.pathname === '/cf/update' && request.method() === 'PUT') {
+        const scenario = scenarios.shift();
+        const payload = new URLSearchParams(request.postData());
+        writes.push(Object.fromEntries(payload));
+        if (!scenario) return route.fulfill({ status: 400 });
+        const [status, body, delay = 0] = scenario;
+        await new Promise(done => setTimeout(done, delay));
+        return route.fulfill({ status, contentType: 'text/javascript; charset=utf-8', body });
+    }
+    blocked.push(url.href);
+    return route.abort();
+});
+
+async function load(path) {
+    await page.goto(root + path);
+    await page.addScriptTag({ path: jquery });
+    // Minimal Migrate/host shims. The native cf_edit and Table.js files below are unmodified.
+    await page.evaluate(() => {
+        const $ = window.jQuery;
+        const ready = $.fn.ready;
+        const callbacks = [];
+        $.fn.ready = function (fn) { callbacks.push(fn); return this; };
+        window.flushFixtureReady = () => {
+            $.fn.ready = ready;
+            for (const fn of callbacks) fn.call(document, $);
+        };
+        const find = $.fn.find;
+        $.fn.find = function (selector) {
+            const result = find.apply(this, arguments);
+            if (typeof selector === 'string') result.selector = selector;
+            return result;
+        };
+        $.fn.live = function (type, fn) { $(document).on(type, this.selector, fn); return this; };
+        $.fn.die = function (type) { $(document).off(type, this.selector); return this; };
+        window.masterLargeArray = ['食費', '現金'];
+        window.masterMiddleArray = ['分類'];
+        window.stringLengthCheck = (field, max) => field.value.length <= max;
+        $.fn.datepicker = function () { return this; };
+    });
+    await page.addScriptTag({ content: readFileSync(editorJs, 'utf8') });
+    await page.addScriptTag({ content: readFileSync(tableJs, 'utf8') });
+    await page.evaluate(() => window.flushFixtureReady());
+    await page.waitForFunction(() => window.jQuery.fn.putWithAjax && window.Table?.tabledata['cf-detail-table']);
+    await page.addScriptTag({ path: script });
+    await page.waitForSelector('.mfr-memo');
+}
+const ids = () => page.locator('tbody.list_body > tr.transaction_list').evaluateAll(rows => rows.map(r => Number(r.id.split('-').at(-1))));
+const groupFor = id => page.locator(`#js-transaction-${id}`).evaluate(row => {
+    while ((row = row.previousElementSibling)) if (row.matches('.mfr-group')) return row.textContent.trim();
+});
+const memo = id => page.locator(`#js-transaction-${id} td.memo .mfr-memo`);
+const field = id => page.locator(`#js-transaction-${id} .v_memo`);
+const summary = id => page.locator(`#js-transaction-${id} td.memo .noform > span`);
+const highlighted = id => page.locator(`#js-transaction-${id}`).evaluate(row => row.hasAttribute('data-mfr-unreconciled'));
+const groupToggle = page.locator('.mfr-group-toggle');
+const amount = page.locator('#cf-detail-table th.amnt');
+const date = page.locator('#cf-detail-table th.date');
+const status = `$('.js-saving').hide(); $('.js-saved').show();`;
+
+try {
+    await load('/cf');
+    assert.equal(writes.length, 0);
+    assert.equal(await groupToggle.getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.locator('.mfr-group th').first().evaluate(th => getComputedStyle(th).textAlign), 'left');
+    for (const button of [groupToggle, memo(1), memo(2)]) {
+        assert.equal(await button.textContent(), '');
+        assert(await button.locator('svg').isVisible());
+        assert(await button.getAttribute('aria-label'));
+    }
+    for (const button of [groupToggle, memo(1), page.locator('.mfr-disclosure').first()]) {
+        assert.equal(await button.evaluate(b => getComputedStyle(b, '::before').content), 'none');
+    }
+    assert.equal(await page.locator('#js-transaction-1 td.memo .icon-pencil').count(), 1);
+    assert(!(await page.locator('#js-transaction-1 td.memo .icon-pencil').isVisible()));
+    assert.notEqual(await memo(1).locator('svg').innerHTML(), await memo(2).locator('svg').innerHTML());
+    assert.equal(await groupFor(1), '東京銀行 支店A');
+    assert.equal(await groupFor(3), await groupFor(1));
+    assert.equal(await groupFor(5), '振替元不明');
+    const transferRow = page.locator('#js-transaction-3');
+    const transferDisplay = transferRow.locator('td.date span, td.content span, td.amount span, .transfer_account_box, .js-switch-transfer, .mfr-memo svg');
+    assert(await transferDisplay.evaluateAll(nodes => nodes.every(node => getComputedStyle(node).backgroundColor === 'rgba(0, 0, 0, 0)')));
+    assert.equal(await transferRow.locator('td.content span').evaluate(node => getComputedStyle(node).color), 'rgb(185, 185, 185)');
+    assert.equal(await transferRow.locator('td.content').evaluate(node => getComputedStyle(node).backgroundColor), 'rgb(253, 239, 226)');
+    assert.equal(await page.getByRole('button', { name: '同名：折りたたむ' }).count(), 2);
+    const groupNames = () => page.locator('.mfr-group').allTextContents();
+    const names = await groupNames();
+    assert.deepEqual(names, [...names].sort(new Intl.Collator('ja').compare));
+    assert(await highlighted(1));
+    assert(!(await highlighted(2)));
+    assert.equal(await page.locator('#js-transaction-1 td.date').evaluate(td => getComputedStyle(td).backgroundColor), 'rgb(253, 239, 226)');
+    const collapse = page.getByRole('button', { name: '東京銀行 支店A：折りたたむ' });
+    await collapse.click();
+    assert(!(await memo(1).isVisible()));
+    await amount.click();
+    assert.deepEqual(await groupNames(), names);
+    assert(!(await memo(1).isVisible()));
+    await page.getByRole('button', { name: '東京銀行 支店A：展開する' }).click();
+    assert(await memo(1).isVisible());
+    await groupToggle.click();
+    assert.deepEqual(await ids(), [2, 1, 4, 3, 6, 7, 5]); // Equal amount retains prior date order.
+    await amount.click();
+    assert.deepEqual(await ids(), [5, 7, 6, 3, 1, 4, 2]);
+    assert.match(await amount.getAttribute('class'), /table-sorted-asc/);
+    await groupToggle.click();
+    const filter = page.locator('#cf-detail-table th.lctg select');
+    await filter.selectOption('/食費/');
+    assert.equal(await page.locator('tr.transaction_list:visible').count(), 4);
+    await filter.selectOption('');
+    assert.equal(await page.locator('tr.transaction_list:visible').count(), 7);
+
+    // Ignore synthetic activation; use real mouse/keyboard events for all candidate memo writes.
+    await memo(1).dispatchEvent('click');
+    assert.equal(writes.length, 0);
+    scenarios.push([200, status, 600]);
+    await memo(1).click();
+    assert(await memo(1).isDisabled());
+    assert(await highlighted(1));
+    assert.equal(await summary(1).textContent(), ' *');
+    const box = await memo(1).boundingBox();
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    await page.waitForFunction(() => !document.querySelector('#js-transaction-1 .mfr-memo').disabled);
+    assert.equal(writes.length, 1);
+    assert.deepEqual(writes[0], {
+        'user_asset_act[id]': '1', 'user_asset_act[table_name]': 'fixture', 'user_asset_act[memo]': '*',
+        'user_asset_act[is_target]': '', 'user_asset_act[large_category_id]': '',
+    });
+    assert(!(await highlighted(1)));
+    assert.equal(await summary(1).textContent(), '*');
+    assert.equal(await summary(2).textContent(), '*');
+
+    scenarios.push([422, '']);
+    await memo(1).click();
+    await page.waitForFunction(() => document.querySelector('#js-transaction-1 .mfr-memo').title.includes('保存できません'));
+    assert(!(await highlighted(1)));
+    assert.equal(await field(1).inputValue(), '*');
+    assert(!(await page.locator('.js-saving').isVisible()));
+    scenarios.push([200, status]);
+    await memo(1).focus();
+    await page.keyboard.press('Space');
+    await page.waitForFunction(() => document.querySelector('#js-transaction-1').hasAttribute('data-mfr-unreconciled'));
+    assert.equal(await field(1).inputValue(), '');
+
+    // Compatible memo cells are toggle-only, whether blank or showing '*'.
+    await page.locator('#js-transaction-1 td.memo').click({ position: { x: 3, y: 3 } });
+    await summary(2).click();
+    assert(!(await field(1).isVisible()));
+    assert(!(await field(2).isVisible()));
+    assert.equal(writes.length, 3);
+
+    // Open the fixture editor directly to exercise the safety guard and native change on blur.
+    scenarios.push([200, status]);
+    await field(1).evaluate(input => input.parentElement.classList.remove('hide'));
+    await field(1).fill('*');
+    const previousWrites = writes.length;
+    await groupToggle.click();
+    assert.equal(await groupToggle.getAttribute('aria-pressed'), 'true');
+    assert(await field(1).evaluate(input => input === document.activeElement));
+    assert.equal(writes.length, previousWrites);
+    await amount.click();
+    await page.waitForFunction(() => !document.querySelector('#js-transaction-1').hasAttribute('data-mfr-unreconciled'));
+    assert.equal(writes.at(-1)['user_asset_act[memo]'], '*');
+
+    // Simulate a native response that scans all tbody rows, renders the saved
+    // memo and then throws before switching off its spinner.
+    const replacement = JSON.stringify(row(1, '06', 40, '東京銀行 支店A', ''));
+    scenarios.push([200, `
+        if (document.querySelector('.mfr-group,[data-mfr-date-span]')) throw new Error('non-native rows or spans');
+        Table.sort(document.querySelector('#cf-detail-table'), {col:3, sorttype:Sort.numeric});
+        if (document.querySelector('.mfr-group')) throw new Error('projection resumed during the response');
+        $('#js-transaction-1').replaceWith(${replacement});
+        throw new Error('simulated error after render');
+    `]);
+    await memo(1).click();
+    await page.waitForFunction(() => document.querySelector('#js-transaction-1').hasAttribute('data-mfr-unreconciled') && document.querySelector('.mfr-group'));
+    assert.equal(await memo(1).count(), 1);
+    assert(!(await memo(1).isDisabled()));
+    assert(!(await page.locator('.js-saving').isVisible()));
+    scenarios.push([200, 'void 0;']);
+    await memo(4).click();
+    await page.waitForFunction(() => document.querySelector('#js-transaction-4 .mfr-memo').title.includes('保存結果を確認できません'));
+    assert(await memo(4).isDisabled());
+    assert(await highlighted(4));
+    assert(!(await page.locator('.js-saving').isVisible()));
+
+    // Native month/partial refresh and complete table replacement preserve the amount sort.
+    const newRows = [row(11, '01', 12, 'あおい銀行', ''), row(12, '02', 24, 'あおい銀行', '*')].join('');
+    await page.evaluate(rows => {
+        document.querySelector('#cf-detail-table tbody').innerHTML = rows;
+        Table.sort(document.querySelector('#cf-detail-table th.date'), {});
+    }, newRows);
+    await page.waitForFunction(() => document.querySelector('th.amnt').classList.contains('table-sorted-desc') && document.querySelectorAll('.mfr-memo').length === 2);
+    assert.deepEqual(await ids(), [12, 11]);
+    await page.evaluate(html => {
+        document.querySelector('#cf-detail-table').outerHTML = html;
+        const table = document.querySelector('#cf-detail-table');
+        Table.autofilter(table);
+        Table.autosort(table, { col: 1 });
+    }, table(newRows));
+    await page.waitForFunction(() => document.querySelectorAll('.mfr-memo').length === 2 && document.querySelectorAll('.mfr-group-toggle').length === 1);
+    assert.deepEqual(await ids(), [12, 11]);
+    await page.locator('#cf-detail-table tbody').evaluate(body => { body.replaceChildren(); });
+    await page.waitForFunction(() => document.querySelectorAll('.mfr-group').length === 0);
+    await page.addScriptTag({ path: script });
+    assert.equal(await groupToggle.count(), 1);
+
+    await load('/cf');
+    assert.equal(await groupToggle.getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.locator('.mfr-disclosure[aria-expanded=false]').count(), 0);
+    assert.match(await date.getAttribute('class'), /table-sorted-asc/);
+
+    // Identical calendar dates can have distinct native sort-key suffixes.
+    const dateCell = id => page.locator(`#js-transaction-${id} td.date`);
+    await page.evaluate(() => {
+        for (const id of [1, 2, 3, 6]) {
+            const cell = document.querySelector(`#js-transaction-${id} td.date`);
+            cell.dataset.tableSortableValue = `2026/02/02-${id}`;
+            cell.querySelector('span').textContent = '02';
+            if (id === 6) cell.classList.add('form-switch-td');
+        }
+        document.querySelector('th.date').click();
+    });
+    await page.waitForFunction(() => document.querySelector('#js-transaction-1 td.date').rowSpan === 2);
+    assert(!(await dateCell(3).isVisible()));
+    assert(await dateCell(2).isVisible()); // Another group; same date.
+    assert(await dateCell(6).isVisible()); // Editable, never hidden by a span.
+    const columnsAligned = () => page.evaluate(() => {
+        const left = id => document.querySelector(`#js-transaction-${id} td.content`).getBoundingClientRect().left;
+        return left(1) === left(3);
+    });
+    assert(await columnsAligned());
+    const centeredOnFirstRow = () => {
+        const row = document.querySelector('#js-transaction-1');
+        const date = row.querySelector('td.date span');
+        const middle = e => { const r = e.getBoundingClientRect(); return r.top + r.height / 2; };
+        return Math.abs(middle(date) - middle(row)) < 2;
+    };
+    await page.waitForFunction(centeredOnFirstRow);
+    await page.locator('#js-transaction-1 td.content').evaluate(cell => { cell.innerHTML += '<br>複数行<br>複数行'; });
+    await page.waitForFunction(centeredOnFirstRow);
+    const bands = dateCell(1).locator('.mfr-date-band');
+    const bandColors = () => bands.evaluateAll(nodes => nodes.map(node => getComputedStyle(node).backgroundColor));
+    assert.deepEqual(await bandColors(), ['rgb(253, 239, 226)', 'rgb(253, 239, 226)']);
+    await page.evaluate(() => {
+        for (const id of [1, 3]) document.querySelector(`#js-transaction-${id} .v_memo`).defaultValue = '*';
+    });
+    await page.waitForFunction(() => !document.querySelector('#js-transaction-1 td.date [data-mfr-date-orange]'));
+    await page.locator('#js-transaction-1 td.content').hover();
+    assert.deepEqual(await bandColors(), ['rgb(245, 245, 245)', 'rgb(248, 249, 249)']);
+    assert.equal(await dateCell(1).evaluate(cell => getComputedStyle(cell).backgroundColor), 'rgba(0, 0, 0, 0)');
+    await page.locator('#js-transaction-3 td.content').hover();
+    assert.deepEqual(await bandColors(), ['rgb(255, 255, 255)', 'rgb(245, 245, 245)']);
+    assert(await bands.evaluateAll(nodes => nodes.every((node, i) => {
+        const row = document.querySelector(`#js-transaction-${[1, 3][i]}`);
+        return Math.abs(node.getBoundingClientRect().height - row.getBoundingClientRect().height) < 1;
+    })));
+    await page.mouse.move(0, 0);
+    assert.deepEqual(await bandColors(), ['rgb(255, 255, 255)', 'rgb(248, 249, 249)']);
+    assert.equal(await transferRow.locator('td.content span').evaluate(node => getComputedStyle(node).backgroundColor), 'rgb(248, 249, 249)');
+    await page.getByRole('button', { name: '東京銀行 支店A：折りたたむ' }).click();
+    assert.equal(await dateCell(1).getAttribute('rowspan'), null);
+    await page.getByRole('button', { name: '東京銀行 支店A：展開する' }).click();
+    assert.equal(await dateCell(1).getAttribute('rowspan'), '2');
+    await groupToggle.click();
+    assert.equal(await dateCell(1).getAttribute('rowspan'), '3');
+    await amount.click();
+    assert.equal(await dateCell(2).getAttribute('rowspan'), '2');
+    assert(await dateCell(3).isVisible()); // Different date between the equal dates.
+    await page.locator('#cf-detail-table th.lctg select').selectOption('/食費/');
+    assert.equal(await dateCell(1).getAttribute('rowspan'), '2'); // Ignore intervening filtered row.
+    assert(!(await dateCell(3).isVisible()));
+    assert(await columnsAligned());
+    await page.locator('#cf-detail-table th.lctg select').selectOption('');
+    assert(await dateCell(3).isVisible());
+
+    await load('/accounts/show/fixture');
+    assert.equal(await groupToggle.count(), 0);
+    assert.equal(await page.locator('.mfr-group').count(), 0);
+    assert.match(await date.getAttribute('class'), /table-sorted-asc/);
+    assert.deepEqual(await ids(), [5, 2, 3, 1, 6, 7, 4]);
+    await date.click();
+    assert.deepEqual(await ids(), [4, 7, 6, 1, 3, 2, 5]);
+    scenarios.push([200, status]);
+    await memo(2).click();
+    await page.waitForFunction(() => document.querySelector('#js-transaction-2').hasAttribute('data-mfr-unreconciled'));
+    assert.equal(writes.at(-1)['user_asset_act[id]'], '2');
+    assert.equal(writes.at(-1)['user_asset_act[memo]'], '');
+    assert.deepEqual(errors, []);
+    assert(scenarios.length === 0);
+    assert.deepEqual(blocked, []);
+    assert.equal(writes.length, 7);
+    console.log('PASS: isolated browser tests (native sorter, filter, edited and toggled memos, confirmation/errors, lifecycle)');
+} catch (error) {
+    if (errors.length) console.error('Browser errors:', errors);
+    throw error;
+} finally {
+    await browser.close();
+}
