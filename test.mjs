@@ -233,10 +233,62 @@ try {
         Table.sort(document.querySelector('#cf-detail-table'), {col:3, sorttype:Sort.numeric});
         if (document.querySelector('.mfr-group')) throw new Error('projection resumed during the response');
         $('#js-transaction-1').replaceWith(${replacement});
+        // Match the live DOM: a body tooltip whose table-only title is still
+        // present on non-hovered anchors but whose original owner is gone.
+        $('#js-transaction-2 td.delete, #js-transaction-3 td.delete').attr('data-original-title', '削除の説明');
+        $('<div id="tip-orphan" class="tooltip fade top in"><div class="tooltip-arrow"></div><div class="tooltip-inner">削除の説明</div></div>').appendTo('body');
+        $('.js-saving').attr('data-original-title', '表外の説明');
+        $('<div id="tip-unrelated" class="tooltip fade top in"><div class="tooltip-arrow"></div><div class="tooltip-inner">表外の説明</div></div>').appendTo('body');
+        const memo = $('#js-transaction-1 td.memo');
+        memo.attr('data-original-title', 'クリックして編集し、Enterキーを押せば変更出来ます。');
+        memo.on('mouseenter.simpleTooltip', () => {
+            const tip = $('<div id="tip-memo-editor" class="tooltip fade top in"><div class="tooltip-arrow"></div><div class="tooltip-inner"></div></div>');
+            tip.find('.tooltip-inner').text(memo.attr('data-original-title'));
+            tip.appendTo('body');
+        });
         throw new Error('simulated error after render');
-    `]);
+    `, 500]);
     await memo(1).click();
+    await page.evaluate(() => {
+        // Model MoneyForward's body-mounted simpleTooltip. jQuery.replaceWith
+        // drops the owner's handlers and data, but does not remove the tip.
+        function setup(anchor, id) {
+            const source = $(anchor);
+            const state = { $tip: null };
+            source.data('simpleTooltip', state);
+            source.on('mouseenter.simpleTooltip focus.simpleTooltip', event => {
+                state.$tip = $('<div class="tooltip fade top"><div class="tooltip-arrow"></div><div class="tooltip-inner">Fixture</div></div>').attr('id', id).appendTo(document.body);
+                if (event.type === 'mouseenter') state.$tip.addClass('in');
+            });
+            source.on('mouseleave.simpleTooltip blur.simpleTooltip', () => {
+                const tip = state.$tip;
+                state.$tip = null;
+                if (tip) setTimeout(() => tip.detach(), 150);
+            });
+            source.triggerHandler('focus.simpleTooltip');
+        }
+        setup(document.querySelector('#js-transaction-1 td.note'), 'tip-replaced-row');
+        setup(document.querySelector('#js-transaction-2 td.note'), 'tip-retained-row');
+        setup(document.querySelector('.js-saving'), 'tip-outside-table');
+    });
+    assert.equal(await page.locator('body > .tooltip').count(), 3);
     await page.waitForFunction(() => document.querySelector('#js-transaction-1').hasAttribute('data-mfr-unreconciled') && document.querySelector('.mfr-group'));
+    assert.equal(await page.locator('#tip-replaced-row,#tip-retained-row').count(), 0);
+    assert.equal(await page.locator('#tip-outside-table').count(), 1);
+    await page.waitForSelector('#tip-orphan', { state: 'detached' });
+    assert.equal(await page.locator('#tip-unrelated').count(), 1);
+    const memoCell = page.locator('#js-transaction-1 td.memo');
+    assert.match(await memoCell.getAttribute('data-original-title'), /クリックして編集/);
+    await memo(1).hover();
+    await page.waitForSelector('#tip-memo-editor');
+    assert.equal(await memo(1).getAttribute('title'), '照合済みにする');
+    await page.locator('#js-transaction-1 td.content').hover();
+    await page.waitForSelector('#tip-memo-editor', { state: 'detached' });
+    const tipAnchor = page.locator('#js-transaction-2 td.note');
+    await tipAnchor.hover();
+    await page.waitForSelector('#tip-retained-row');
+    await page.locator('#js-transaction-2 td.content').hover();
+    await page.waitForSelector('#tip-retained-row', { state: 'detached' });
     assert.equal(await memo(1).count(), 1);
     assert(!(await memo(1).isDisabled()));
     assert(!(await page.locator('.js-saving').isVisible()));

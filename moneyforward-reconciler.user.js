@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MoneyForward Reconciler
 // @namespace    moneyforward-reconciler
-// @version      1.0.0
+// @version      1.0.1
 // @description  Beancount reconciliation, oldest-first sorting, and account groups for MoneyForward ME.
 // @match        https://moneyforward.com/cf
 // @match        https://moneyforward.com/cf?*
@@ -757,17 +757,77 @@
         if (event.target.closest?.(TABLE) && event.target.closest?.('td > .form')) schedule();
     });
 
+    function dismissTooltip(anchor) {
+        const source = $(anchor);
+        const tip = source.data('simpleTooltip')?.$tip;
+        if (!tip?.length) return;
+        source.triggerHandler('mouseleave.simpleTooltip');
+        tip.detach(); // No fade at the obsolete position while the table moves.
+    }
+    function dismissTransactionTooltips(table) {
+        if (!table) return;
+        // MoneyForward's simpleTooltip mounts the tip under <body>. Moving or
+        // replacing its source row can bypass the normal mouseleave handler.
+        for (const anchor of table.querySelectorAll(`${ROW} [data-original-title]`)) dismissTooltip(anchor);
+    }
+    function isNativeTip(node) {
+        return node.nodeType === 1 && node.matches('div.tooltip') &&
+            !!node.querySelector(':scope > .tooltip-arrow + .tooltip-inner');
+    }
+    let tooltipSweepScheduled = false;
+    function scheduleTooltipSweep() {
+        if (tooltipSweepScheduled || !document.body.querySelector(':scope > div.tooltip.in')) return;
+        tooltipSweepScheduled = true;
+        requestAnimationFrame(() => {
+            tooltipSweepScheduled = false;
+            const table = document.querySelector(TABLE);
+            if (!table) return;
+            const tips = [...document.body.querySelectorAll(':scope > div.tooltip.in')].filter(isNativeTip);
+            if (!tips.length) return;
+            const titles = new Map(tips.map(tip => [tip.querySelector('.tooltip-inner').textContent, []]));
+            const owners = new Map();
+            for (const anchor of document.querySelectorAll('[data-original-title]')) {
+                titles.get(anchor.getAttribute('data-original-title'))?.push(anchor);
+                const tip = $(anchor).data('simpleTooltip')?.$tip?.[0];
+                if (tip) owners.set(tip, anchor);
+            }
+            for (const tip of tips) {
+                const owner = owners.get(tip);
+                if (owner) {
+                    if (table.contains(owner) && !owner.matches(':hover, :focus')) dismissTooltip(owner);
+                    continue;
+                }
+                // A replaced row loses its jQuery data. Only remove ownerless
+                // tips if their title belongs exclusively to inactive table cells.
+                const matches = titles.get(tip.querySelector('.tooltip-inner').textContent);
+                if (matches.length && matches.every(anchor => table.contains(anchor) && !anchor.matches(':hover, :focus'))) {
+                    tip.remove();
+                }
+            }
+        });
+    }
+    const nativeTips = new MutationObserver(records => {
+        if (records.some(record => [...record.addedNodes].some(isNativeTip))) scheduleTooltipSweep();
+    });
+    nativeTips.observe(document.body, { childList: true });
+    document.addEventListener('pointerover', scheduleTooltipSweep, { passive: true });
+
     let nativeResponseDepth = 0;
     function withNativeTable(run) {
         nativeResponseDepth++;
         try {
             if (nativeResponseDepth === 1 && view) {
+                dismissTransactionTooltips(view.table);
                 updateDateSpans(view, false);
                 flatten(view);
             }
             return run();
         } finally {
-            if (--nativeResponseDepth === 0) schedule();
+            if (--nativeResponseDepth === 0) {
+                dismissTransactionTooltips(document.querySelector(TABLE));
+                schedule();
+                scheduleTooltipSweep();
+            }
         }
     }
     function targetTable(arg) { return arg?.closest?.('table'); }
@@ -826,6 +886,7 @@
         for (const row of v.order) installMemo(row);
         toolbar(v);
         project(v);
+        scheduleTooltipSweep();
     }
     function schedule() {
         if (scheduled) return;
