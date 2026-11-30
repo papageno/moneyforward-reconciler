@@ -43,7 +43,7 @@ const initial = [row(1, '06', 40, '東京銀行 支店A', ' *'), row(2, '02', 90
     row(3, '03', 30, '東京銀行 支店Aからあおい銀行への振替', '', 'transfer'),
     row(4, '10', 40, 'あおい銀行', ''), row(5, '01', 5, '方向なし', '', 'transfer'),
     row(6, '07', 19, '同名', '', 'manual'), row(7, '08', 18, '同名', '', 'manual')].join('');
-const table = body => `<table class="table table-autosort:1 table-autosort table-autofilter" id="cf-detail-table"><thead><tr>
+const table = body => `<table class="table table-hover table-autosort:1 table-autosort table-autofilter" id="cf-detail-table"><thead><tr>
    <th>対象</th><th class="date table-sortable:string">日付</th><th class="note table-sortable:string">内容</th>
    <th class="amnt table-sortable:numeric">金額</th><th class="serv table-sortable:string">保有金融機関</th>
    <th class="lctg table-filterable">大項目</th><th>中項目</th><th>メモ</th><th>振替</th><th>削除</th></tr></thead>
@@ -100,6 +100,7 @@ async function load(path) {
         window.masterLargeArray = ['食費', '現金'];
         window.masterMiddleArray = ['分類'];
         window.stringLengthCheck = (field, max) => field.value.length <= max;
+        window.amountCheck = (_event, field) => /^-?[0-9]+$/.test(field.val());
         $.fn.datepicker = function () { return this; };
     });
     await page.addScriptTag({ content: readFileSync(editorJs, 'utf8') });
@@ -366,6 +367,16 @@ try {
     assert.equal(await dateCell(1).evaluate(cell => getComputedStyle(cell).backgroundColor), 'rgba(0, 0, 0, 0)');
     await page.locator('#js-transaction-3 td.content').hover();
     assert.deepEqual(await bandColors(), ['rgb(255, 255, 255)', 'rgb(245, 245, 245)']);
+    const secondDateCoords = await page.evaluate(() => {
+        const date = document.querySelector('#js-transaction-1 td.date').getBoundingClientRect();
+        const row = document.querySelector('#js-transaction-3').getBoundingClientRect();
+        return { x: date.left + date.width / 2, y: row.top + row.height / 2 };
+    });
+    await page.mouse.move(secondDateCoords.x, secondDateCoords.y);
+    assert.deepEqual(await bandColors(), ['rgb(255, 255, 255)', 'rgb(245, 245, 245)']);
+    const contentsBg = id => page.locator(`#js-transaction-${id} td.content`).evaluate(cell => getComputedStyle(cell).backgroundColor);
+    assert.notEqual(await contentsBg(1), 'rgb(245, 245, 245)');
+    assert.equal(await contentsBg(3), 'rgb(245, 245, 245)');
     assert(await bands.evaluateAll(nodes => nodes.every((node, i) => {
         const row = document.querySelector(`#js-transaction-${[1, 3][i]}`);
         return Math.abs(node.getBoundingClientRect().height - row.getBoundingClientRect().height) < 1;
@@ -405,6 +416,43 @@ try {
     assert(scenarios.length === 0);
     assert.deepEqual(blocked, []);
     assert.equal(writes.length, 7);
+
+    for (const path of ['/cf', '/accounts/show/fixture']) {
+        await load(path);
+        // Model the independently inspected native markup for manually editable rows.
+        await page.evaluate(() => {
+            const row = document.querySelector('#js-transaction-6');
+            for (const [column, name, value] of [[2, 'content', '入力前'], [3, 'amount', '-620']]) {
+                const cell = row.cells[column];
+                cell.classList.add('form-switch-td');
+                cell.innerHTML = `<div class="noform"><span>${value}</span><i class="icon-pencil"></i></div><div class="form hide"><input type="text" class="v_${name}" name="user_asset_act[${name}]" value="${value}"></div>`;
+                row.querySelector('form').insertAdjacentHTML('beforeend', `<input class="js-form-field-${name}" name="user_asset_act[${name}]" value="${value}">`);
+            }
+        });
+        for (const [name, value, useEnter] of [['content', '入力後', path === '/cf'], ['amount', '-650', path !== '/cf']]) {
+            const cell = page.locator(`#js-transaction-6 td.${name}`);
+            const input = cell.locator('input');
+            const finishEdit = () => useEnter ? input.press('Enter') : page.locator('main').click({ position: { x: 0, y: 0 } });
+            const before = writes.length;
+            await cell.click();
+            assert(await input.evaluate(el => document.activeElement === el), `${path}: ${name} should receive native focus`);
+            await finishEdit();
+            await input.waitFor({ state: 'hidden', timeout: 3000 });
+            assert.equal(writes.length, before);
+
+            await cell.click();
+            await input.fill(value);
+            scenarios.push([200, status]);
+            await finishEdit();
+            await page.waitForFunction(() => document.querySelector('.js-saved').style.display !== 'none');
+            assert.equal(writes.length, before + 1);
+            assert.equal(writes.at(-1)['user_asset_act[id]'], '6');
+            assert.equal(writes.at(-1)[`user_asset_act[${name}]`], value);
+            assert.equal(await cell.locator('.noform span').textContent(), value);
+        }
+    }
+    assert.deepEqual(errors, []);
+    assert.deepEqual(blocked, []);
     console.log('PASS: isolated browser tests (native sorter, filter, edited and toggled memos, confirmation/errors, lifecycle)');
 } catch (error) {
     if (errors.length) console.error('Browser errors:', errors);

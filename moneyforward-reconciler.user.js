@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MoneyForward Reconciler
 // @namespace    moneyforward-reconciler
-// @version      1.0.1
+// @version      1.0.2
 // @description  Beancount reconciliation, oldest-first sorting, and account groups for MoneyForward ME.
 // @match        https://moneyforward.com/cf
 // @match        https://moneyforward.com/cf?*
@@ -67,6 +67,10 @@
         #cf-detail-table .mfr-date-band { display: block; background: var(--mfr-date-bg, #fff) !important; }
         #cf-detail-table .mfr-date-band[data-mfr-date-hover] { background: var(--mfr-date-hover-color, #f5f5f5) !important; }
         #cf-detail-table .mfr-date-band[data-mfr-date-orange] { background: #fdefe2 !important; }
+        #cf-detail-table.table-hover > tbody.list_body > tr[data-mfr-hover-suppress]:not([data-mfr-unreconciled]) > td:not([data-mfr-date-span]) {
+          background-color: var(--mfr-row-rest-color, transparent); }
+        #cf-detail-table.table-hover > tbody.list_body > tr[data-mfr-hover-forward]:not([data-mfr-unreconciled]) > td:not([data-mfr-date-span]) {
+          background-color: var(--mfr-row-hover-color, #f5f5f5); }
         #cf-detail-table td.date[data-mfr-date-span] > div[data-mfr-date-aligned] {
           position: relative; transform: translateY(calc(var(--mfr-date-midpoint) - 50%));
         }
@@ -531,7 +535,26 @@
     const dateBandsByRow = new Map();
     const dateLayers = new Map();
     let hoverBand = null;
+    let redirectedHover = null;
     let pointer = null;
+    function updateRedirectedHover(anchor, row, band) {
+        const previous = redirectedHover;
+        if (previous?.anchor === anchor && previous?.row === row) return;
+        if (previous) {
+            previous.anchor.removeAttribute('data-mfr-hover-suppress');
+            previous.anchor.style.removeProperty('--mfr-row-rest-color');
+            previous.row.removeAttribute('data-mfr-hover-forward');
+            previous.row.style.removeProperty('--mfr-row-hover-color');
+            redirectedHover = null;
+        }
+        if (!anchor || !row || anchor === row) return;
+        const color = band?.style.getPropertyValue('--mfr-date-hover-color');
+        anchor.style.setProperty('--mfr-row-rest-color', getComputedStyle(anchor).backgroundColor);
+        if (color) row.style.setProperty('--mfr-row-hover-color', color);
+        anchor.setAttribute('data-mfr-hover-suppress', '');
+        row.setAttribute('data-mfr-hover-forward', '');
+        redirectedHover = { anchor, row };
+    }
     function setDateHover(band) {
         if (band === hoverBand) return;
         hoverBand?.removeAttribute('data-mfr-date-hover');
@@ -550,6 +573,7 @@
                 band.style.setProperty('--mfr-date-hover-color', color);
             }
         }
+        updateRedirectedHover(rows?.[0], rows ? row : null, band);
         setDateHover(band);
     }
     document.addEventListener('pointermove', event => {
@@ -560,6 +584,7 @@
     document.addEventListener('pointerout', event => {
         if (event.relatedTarget) return;
         pointer = null;
+        updateRedirectedHover(null, null);
         setDateHover(null);
     }, { capture: true, passive: true });
     function syncDateHover() {
@@ -753,8 +778,29 @@
             event.target.closest('table') === view?.table) schedule();
     }, true);
 
+    const nativeEditorStarts = new WeakMap();
+    const nativeTextEditor = 'td.form-switch-td > .form:not(.hide) > input:is(.v_amount, .v_content)';
+    document.addEventListener('focusin', event => {
+        const input = event.target;
+        if (input.matches?.(nativeTextEditor) && input.closest('table') === view?.table) {
+            nativeEditorStarts.set(input, input.value);
+        }
+    });
     document.addEventListener('focusout', event => {
-        if (event.target.closest?.(TABLE) && event.target.closest?.('td > .form')) schedule();
+        const input = event.target;
+        if (!input.closest?.(TABLE) || !input.closest('td > .form')) return;
+        schedule();
+        // The native editor closes in its change handler, so leaving the
+        // original value untouched never closes it. Close that no-op case only.
+        if (!input.matches(nativeTextEditor) || !nativeEditorStarts.has(input)) return;
+        const start = nativeEditorStarts.get(input);
+        nativeEditorStarts.delete(input);
+        if (input.value !== start) return;
+        setTimeout(() => {
+            if (!input.isConnected || input.value !== start || !input.matches(nativeTextEditor)) return;
+            input.parentElement.classList.add('hide');
+            input.closest('td').querySelector(':scope > .noform')?.classList.remove('hide');
+        });
     });
 
     function dismissTooltip(anchor) {
