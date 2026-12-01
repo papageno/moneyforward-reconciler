@@ -54,6 +54,7 @@ const html = `<!doctype html><meta charset="utf-8"><style>
     .icon-pencil{float:right;width:10px;height:10px}
     .table-hover tbody tr:hover>td{background-color:#f5f5f5}
     .table td.date{vertical-align:middle}.table td.note.calc{vertical-align:top;padding-top:9px}
+    .table td.content,.table td.amount{padding-right:7px}
     .mf-grayout,.mf-grayout *,.mf-grayout i{background:#f8f9f9;color:#b9b9b9}
     </style>
     <main id="main-container"><div class="js-saving">保存中</div><div class="js-saved">保存済み</div>
@@ -455,6 +456,38 @@ try {
             assert.equal(writes.at(-1)[`user_asset_act[${name}]`], value);
             assert.equal(await cell.locator('.noform span').textContent(), value);
         }
+
+        await page.evaluate(() => {
+            window.copied = [];
+            Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+                writeText: async value => { window.copied.push(value); },
+            } });
+            const transfer = document.querySelector('#js-transaction-3 td.amount');
+            transfer.querySelector('span').outerHTML = '<span class="offset">−1,234</span><div>振替 123</div>';
+            document.querySelector('#js-transaction-2 td.amount span').textContent = '+90';
+        });
+        const beforeCopy = writes.length;
+        const editable = page.locator('#js-transaction-6 td.content');
+        const copy = editable.locator('.mfr-copy');
+        await page.mouse.move(0, 0);
+        assert.equal(await copy.evaluate(button => getComputedStyle(button).opacity), '0');
+        await editable.hover();
+        assert.equal(await copy.evaluate(button => getComputedStyle(button).opacity), '1');
+        assert.equal(await editable.evaluate(cell => getComputedStyle(cell).paddingRight), '7px');
+        const cellBounds = await editable.boundingBox();
+        const buttonBounds = await copy.boundingBox();
+        assert(buttonBounds.x >= cellBounds.x && buttonBounds.y >= cellBounds.y);
+        assert(buttonBounds.x + buttonBounds.width <= cellBounds.x + cellBounds.width);
+        assert(buttonBounds.y + buttonBounds.height <= cellBounds.y + cellBounds.height);
+        assert(buttonBounds.y - cellBounds.y <= 3);
+        await copy.click();
+        assert(!(await editable.locator('input').isVisible()));
+        await page.locator('#js-transaction-3 td.amount').hover();
+        await page.locator('#js-transaction-3 td.amount .mfr-copy').click();
+        const positive = page.locator('#js-transaction-2 td.amount .mfr-copy');
+        await positive.press('Enter');
+        assert.deepEqual(await page.evaluate(() => window.copied), ['入力後', '1,234', '90']);
+        assert.equal(writes.length, beforeCopy);
     }
     assert.deepEqual(errors, []);
     assert.deepEqual(blocked, []);

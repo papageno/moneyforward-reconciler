@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MoneyForward Reconciler
 // @namespace    moneyforward-reconciler
-// @version      1.1.1
+// @version      1.2.0
 // @description  Beancount reconciliation, oldest-first sorting, and account groups for MoneyForward ME.
 // @match        https://moneyforward.com/cf
 // @match        https://moneyforward.com/cf?*
@@ -37,12 +37,14 @@
         open: '<circle cx="8" cy="8" r="5.75"/>',
         checked: '<circle cx="8" cy="8" r="5.75"/><path d="m5.25 8 1.75 1.75 3.75-3.75"/>',
         warning: '<path d="M8 3v6m0 3v1"/>',
+        copy: '<rect x="5" y="5" width="8" height="8" rx="1"/><path d="M10 3H4a1 1 0 0 0-1 1v6"/>',
         group: '<rect x="2" y="2" width="12" height="5" rx="1"/><rect x="2" y="9" width="12" height="5" rx="1"/><path d="M5 4.5h5M5 11.5h5"/>',
     };
     const text = {
         save: '照合済みにする', clear: '未照合に戻す', saving: 'メモを保存中',
         failed: 'メモを保存できませんでした', unknown: 'メモの保存結果を確認できません。再読み込みして確認してください。',
         group: '日付・金融機関別にグループ化', flat: 'グループ化を解除', finishEdit: '編集中の項目を閉じてから操作してください',
+        copyContent: '内容をコピー', copyAmount: '金額をコピー（符号なし）', copied: 'コピーしました', copyFailed: 'コピーできませんでした',
     };
     const style = document.createElement('style');
     style.textContent = `
@@ -69,13 +71,22 @@
         #cf-detail-table td.memo[data-mfr-memo] > .noform > .icon-pencil { display: none !important; }
         #cf-detail-table .mfr-memo { position: absolute; inset-inline-end: 3px; top: 50%; transform: translateY(-50%); }
         #cf-detail-table td[data-mfr-memo]:has(> .form:not(.hide)) > .mfr-memo { visibility: hidden; }
+        #cf-detail-table > tbody.list_body > tr > td[data-mfr-copy] { position: relative; }
+        #cf-detail-table td[data-mfr-copy] > .mfr-copy {
+          position: absolute; z-index: 3; inset-inline-end: 3px; inset-block-start: 2px;
+          background: #fff; border-color: #ccc; opacity: 0; pointer-events: none; }
+        #cf-detail-table td[data-mfr-copy]:hover > .mfr-copy,
+        #cf-detail-table td[data-mfr-copy] > .mfr-copy:focus-visible { opacity: 1; pointer-events: auto; }
+        #cf-detail-table td[data-mfr-copy] > .mfr-copy:hover { background: #f5f5f5; }
+        #cf-detail-table td[data-mfr-copy]:has(> .form:not(.hide)) > .mfr-copy { visibility: hidden; }
         .mfr-button { font: inherit; color: #5a5a5a; border: 1px solid transparent; border-radius: 3px;
           background: transparent; padding: 2px; display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
         .mfr-button:hover:not(:disabled) { background: rgba(0,0,0,.06); }
         .mfr-button:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
         .mfr-button:disabled { cursor: default; opacity: .55; }
         .mfr-button svg { display: block; width: 16px; height: 16px; flex: none; }
-        #cf-detail-table td[data-mfr-memo] > .mfr-memo, .mfr-tools > .mfr-group-toggle {
+        #cf-detail-table td[data-mfr-memo] > .mfr-memo, #cf-detail-table td[data-mfr-copy] > .mfr-copy,
+        .mfr-tools > .mfr-group-toggle {
           box-sizing: border-box; width: 22px; height: 22px; padding: 0;
           display: inline-grid; place-items: center; }
         .mfr-tools > .mfr-group-toggle[aria-pressed=true] { color: #fff; background: #555; border-color: #555; }
@@ -120,6 +131,44 @@
         // Do not blur a native editor (which can itself trigger a MoneyForward save).
         button.addEventListener('mousedown', event => event.preventDefault());
         return button;
+    }
+
+    function copySource(cell, amount) {
+        return cell.querySelector(':scope > .noform > span') ??
+            cell.querySelector(amount ? ':scope > div > span.offset, :scope > div > span:only-child' : ':scope > div > span');
+    }
+    function copyValue(cell, amount) {
+        const value = copySource(cell, amount)?.innerText.trim();
+        if (!amount || !value) return value;
+        // Copy the displayed integer yen with its grouping commas but without
+        // the sign or text from the adjacent transfer label.
+        return value.normalize('NFKC').match(/^[+\-−]?(\d+|\d{1,3}(?:,\d{3})+)$/)?.[1];
+    }
+    function installCopy(row) {
+        for (const [index, selector, amount, title] of [[2, 'td.content', false, text.copyContent], [3, 'td.amount', true, text.copyAmount]]) {
+            const cell = row.cells[index];
+            if (!cell?.matches(selector) || cell.querySelector(':scope > .mfr-copy') || !copySource(cell, amount)) continue;
+            cell.setAttribute('data-mfr-copy', '');
+            const button = control('mfr-copy', 'copy', title);
+            let feedbackTimer;
+            button.addEventListener('click', async event => {
+                event.stopPropagation();
+                if (!event.isTrusted) return;
+                const value = copyValue(cell, amount);
+                try {
+                    if (!value) throw new Error(text.copyFailed);
+                    await navigator.clipboard.writeText(value);
+                    icon(button, 'checked');
+                    announce(text.copied);
+                } catch {
+                    icon(button, 'warning');
+                    announce(text.copyFailed);
+                }
+                clearTimeout(feedbackTimer);
+                feedbackTimer = setTimeout(() => icon(button, 'copy'), 1000);
+            });
+            cell.append(button);
+        }
     }
 
     // Native memo adapter. The script never constructs or sends a request. The live
@@ -721,7 +770,10 @@
         } else if (v.order.length && (changed || replaced)) {
             v.needsSort = true;
         }
-        for (const row of v.order) installMemo(row);
+        for (const row of v.order) {
+            installMemo(row);
+            installCopy(row);
+        }
         toolbar(v);
         project(v);
         scheduleTooltipSweep();
@@ -743,7 +795,8 @@
             if (owns(node)) return false;
             if (record.type === 'attributes') return node.matches?.(`${ROW},${MEMO},td.date,td.note.calc,td.calc,th.table-sortable`);
             return [...record.addedNodes, ...record.removedNodes].some(n => !owns(n) && n.nodeType === 1 &&
-                (n.matches(`${TABLE},thead,tbody,${ROW},${MEMO},td.memo`) || n.querySelector(TABLE) ||
+                (n.matches(`${TABLE},thead,tbody,${ROW},${MEMO},td.memo,td.content,td.amount`) || n.querySelector(TABLE) ||
+                    (node.matches?.('td.content,td.amount') && node.closest(TABLE)) ||
                     (node.closest?.(TABLE) && n.querySelector(`${ROW},${MEMO}`))));
         })) schedule();
     });
