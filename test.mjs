@@ -111,9 +111,6 @@ async function load(path) {
     await page.waitForSelector('.mfr-memo');
 }
 const ids = () => page.locator('tbody.list_body > tr.transaction_list').evaluateAll(rows => rows.map(r => Number(r.id.split('-').at(-1))));
-const groupFor = id => page.locator(`#js-transaction-${id}`).evaluate(row => {
-    while ((row = row.previousElementSibling)) if (row.matches('.mfr-group')) return row.textContent.trim();
-});
 const memo = id => page.locator(`#js-transaction-${id} td.memo .mfr-memo`);
 const field = id => page.locator(`#js-transaction-${id} .v_memo`);
 const summary = id => page.locator(`#js-transaction-${id} td.memo .noform > span`);
@@ -127,42 +124,31 @@ try {
     await load('/cf');
     assert.equal(writes.length, 0);
     assert.equal(await groupToggle.getAttribute('aria-pressed'), 'true');
-    assert.equal(await page.locator('.mfr-group th').first().evaluate(th => getComputedStyle(th).textAlign), 'left');
+    assert.deepEqual(await ids(), [5, 2, 3, 1, 6, 7, 4]);
+    assert.equal(await page.locator('tbody.list_body > tr').count(), 7);
     for (const button of [groupToggle, memo(1), memo(2)]) {
         assert.equal(await button.textContent(), '');
         assert(await button.locator('svg').isVisible());
         assert(await button.getAttribute('aria-label'));
     }
-    for (const button of [groupToggle, memo(1), page.locator('.mfr-disclosure').first()]) {
+    for (const button of [groupToggle, memo(1)]) {
         assert.equal(await button.evaluate(b => getComputedStyle(b, '::before').content), 'none');
     }
     assert.equal(await page.locator('#js-transaction-1 td.memo .icon-pencil').count(), 1);
     assert(!(await page.locator('#js-transaction-1 td.memo .icon-pencil').isVisible()));
     assert.notEqual(await memo(1).locator('svg').innerHTML(), await memo(2).locator('svg').innerHTML());
-    assert.equal(await groupFor(1), '東京銀行 支店A');
-    assert.equal(await groupFor(3), await groupFor(1));
-    assert.equal(await groupFor(5), '振替元不明');
     const transferRow = page.locator('#js-transaction-3');
     const transferDisplay = transferRow.locator('td.date span, td.content span, td.amount span, .transfer_account_box, .js-switch-transfer, .mfr-memo svg');
     assert(await transferDisplay.evaluateAll(nodes => nodes.every(node => getComputedStyle(node).backgroundColor === 'rgba(0, 0, 0, 0)')));
     assert.equal(await transferRow.locator('td.content span').evaluate(node => getComputedStyle(node).color), 'rgb(185, 185, 185)');
     assert.equal(await transferRow.locator('td.content').evaluate(node => getComputedStyle(node).backgroundColor), 'rgb(253, 239, 226)');
-    assert.equal(await page.getByRole('button', { name: '同名：折りたたむ' }).count(), 2);
-    const groupNames = () => page.locator('.mfr-group').allTextContents();
-    const names = await groupNames();
-    assert.deepEqual(names, [...names].sort(new Intl.Collator('ja').compare));
     assert(await highlighted(1));
     assert(!(await highlighted(2)));
     assert.equal(await page.locator('#js-transaction-1 td.date').evaluate(td => getComputedStyle(td).backgroundColor), 'rgb(253, 239, 226)');
-    const collapse = page.getByRole('button', { name: '東京銀行 支店A：折りたたむ' });
-    await collapse.click();
-    assert(!(await memo(1).isVisible()));
     await amount.click();
-    assert.deepEqual(await groupNames(), names);
-    assert(!(await memo(1).isVisible()));
-    await page.getByRole('button', { name: '東京銀行 支店A：展開する' }).click();
-    assert(await memo(1).isVisible());
+    assert.deepEqual(await ids(), [5, 2, 3, 1, 6, 7, 4]); // Outer date order doesn't change.
     await groupToggle.click();
+    assert.equal(await groupToggle.getAttribute('aria-pressed'), 'false');
     assert.deepEqual(await ids(), [2, 1, 4, 3, 6, 7, 5]); // Equal amount retains prior date order.
     await amount.click();
     assert.deepEqual(await ids(), [5, 7, 6, 3, 1, 4, 2]);
@@ -273,7 +259,7 @@ try {
         setup(document.querySelector('.js-saving'), 'tip-outside-table');
     });
     assert.equal(await page.locator('body > .tooltip').count(), 3);
-    await page.waitForFunction(() => document.querySelector('#js-transaction-1').hasAttribute('data-mfr-unreconciled') && document.querySelector('.mfr-group'));
+    await page.waitForFunction(() => document.querySelector('#js-transaction-1').hasAttribute('data-mfr-unreconciled'));
     assert.equal(await page.locator('#tip-replaced-row,#tip-retained-row').count(), 0);
     assert.equal(await page.locator('#tip-outside-table').count(), 1);
     await page.waitForSelector('#tip-orphan', { state: 'detached' });
@@ -307,7 +293,7 @@ try {
         Table.sort(document.querySelector('#cf-detail-table th.date'), {});
     }, newRows);
     await page.waitForFunction(() => document.querySelector('th.amnt').classList.contains('table-sorted-desc') && document.querySelectorAll('.mfr-memo').length === 2);
-    assert.deepEqual(await ids(), [12, 11]);
+    assert.deepEqual(await ids(), [11, 12]);
     await page.evaluate(html => {
         document.querySelector('#cf-detail-table').outerHTML = html;
         const table = document.querySelector('#cf-detail-table');
@@ -315,15 +301,14 @@ try {
         Table.autosort(table, { col: 1 });
     }, table(newRows));
     await page.waitForFunction(() => document.querySelectorAll('.mfr-memo').length === 2 && document.querySelectorAll('.mfr-group-toggle').length === 1);
-    assert.deepEqual(await ids(), [12, 11]);
+    assert.deepEqual(await ids(), [11, 12]);
     await page.locator('#cf-detail-table tbody').evaluate(body => { body.replaceChildren(); });
-    await page.waitForFunction(() => document.querySelectorAll('.mfr-group').length === 0);
+    await page.waitForFunction(() => !document.querySelector('tbody.list_body .transaction_list'));
     await page.addScriptTag({ path: script });
     assert.equal(await groupToggle.count(), 1);
 
     await load('/cf');
     assert.equal(await groupToggle.getAttribute('aria-pressed'), 'true');
-    assert.equal(await page.locator('.mfr-disclosure[aria-expanded=false]').count(), 0);
     assert.match(await date.getAttribute('class'), /table-sorted-asc/);
 
     // Identical calendar dates can have distinct native sort-key suffixes.
@@ -337,10 +322,12 @@ try {
         }
         document.querySelector('th.date').click();
     });
+    await page.waitForFunction(() => !!document.querySelector('td.date[rowspan]'));
+    assert(await dateCell(6).isVisible()); // Editable, never hidden by a span.
+    const hoverFilter = page.locator('#cf-detail-table th.lctg select');
+    await hoverFilter.selectOption('/食費/');
     await page.waitForFunction(() => document.querySelector('#js-transaction-1 td.date').rowSpan === 2);
     assert(!(await dateCell(3).isVisible()));
-    assert(await dateCell(2).isVisible()); // Another group; same date.
-    assert(await dateCell(6).isVisible()); // Editable, never hidden by a span.
     const columnsAligned = () => page.evaluate(() => {
         const left = id => document.querySelector(`#js-transaction-${id} td.content`).getBoundingClientRect().left;
         return left(1) === left(3);
@@ -384,10 +371,7 @@ try {
     await page.mouse.move(0, 0);
     assert.deepEqual(await bandColors(), ['rgb(255, 255, 255)', 'rgb(248, 249, 249)']);
     assert.equal(await transferRow.locator('td.content span').evaluate(node => getComputedStyle(node).backgroundColor), 'rgb(248, 249, 249)');
-    await page.getByRole('button', { name: '東京銀行 支店A：折りたたむ' }).click();
-    assert.equal(await dateCell(1).getAttribute('rowspan'), null);
-    await page.getByRole('button', { name: '東京銀行 支店A：展開する' }).click();
-    assert.equal(await dateCell(1).getAttribute('rowspan'), '2');
+    await hoverFilter.selectOption('');
     await groupToggle.click();
     assert.equal(await dateCell(1).getAttribute('rowspan'), '3');
     await amount.click();
@@ -399,6 +383,33 @@ try {
     assert(await columnsAligned());
     await page.locator('#cf-detail-table th.lctg select').selectOption('');
     assert(await dateCell(3).isVisible());
+
+    await load('/cf');
+    const groupedFixture = [row(11, '02', 70, '西銀行', '*'), row(12, '02', 20, 'あお銀行', '*'),
+        row(13, '02', 50, '西銀行', '*'), row(14, '02', 30, '西銀行からあお銀行への振替', '', 'transfer'),
+        row(15, '03', 10, '西銀行', '*'), row(16, '02', 60, '同名', '', 'manual'),
+        row(17, '02', 80, '同名', '', 'manual')].join('');
+    await page.locator('#cf-detail-table tbody').evaluate((body, rows) => { body.innerHTML = rows; }, groupedFixture);
+    const account = id => page.locator(`#js-transaction-${id} td`).nth(4);
+    await page.waitForFunction(() => document.querySelector('#js-transaction-11')?.cells[4].rowSpan === 2);
+    assert.deepEqual(await ids(), [12, 11, 13, 14, 16, 17, 15]);
+    assert.equal(await dateCell(12).getAttribute('rowspan'), '6');
+    assert.equal(await account(11).getAttribute('rowspan'), '2');
+    assert(!(await account(13).isVisible()));
+    for (const id of [14, 15, 16, 17]) assert(await account(id).isVisible());
+    assert(await account(14).locator('.transfer_account_box').isVisible());
+    assert.equal(await account(11).locator('.mfr-date-band').count(), 2);
+    await amount.click();
+    assert.deepEqual(await ids(), [12, 11, 13, 14, 16, 17, 15]);
+    await amount.click();
+    assert.deepEqual(await ids(), [12, 14, 13, 11, 16, 17, 15]);
+    assert.equal(await account(13).getAttribute('rowspan'), '2');
+    await date.click();
+    assert.equal((await ids())[0], 15); // Date header still reverses the outer groups.
+    await groupToggle.click();
+    assert.equal(await account(11).getAttribute('rowspan'), null);
+    assert.equal(await account(13).getAttribute('rowspan'), null);
+    for (const id of [11, 13, 14, 15, 16, 17]) assert(await account(id).isVisible());
 
     await load('/accounts/show/fixture');
     assert.equal(await groupToggle.count(), 0);

@@ -13,7 +13,7 @@ No build or runtime dependencies are required.
 ## Features
 
 - **Cash flow and individual account histories:** Highlights unreconciled transactions in light orange, adds a memo flag toggle, and starts with oldest-first date sorting. Native column sorting and filtering still work. Adjacent visible rows with the same date share a date cell where the date is not individually editable.
-- **Cash flow only:** Optionally group transactions by financial account, with transfers grouped by their source account. Groups are collapsible and enabled by default. Sorting works within each group, and you can switch back to the flat view at any time.
+- **Cash flow only:** Group by date first, then by financial account within each date. The date and account columns use merged cells instead of separate group headers; editable cells stay separate. Transfers are placed under their source account and keep their original account display. Grouping is on by default; the toolbar button returns to the flat view. The date header changes the order of dates, and other sortable headers order transactions within each date-and-account group.
 
 ## Using the memo flag
 

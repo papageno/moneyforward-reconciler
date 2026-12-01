@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MoneyForward Reconciler
 // @namespace    moneyforward-reconciler
-// @version      1.0.2
+// @version      1.1.0
 // @description  Beancount reconciliation, oldest-first sorting, and account groups for MoneyForward ME.
 // @match        https://moneyforward.com/cf
 // @match        https://moneyforward.com/cf?*
@@ -38,12 +38,11 @@
         checked: '<circle cx="8" cy="8" r="5.75"/><path d="m5.25 8 1.75 1.75 3.75-3.75"/>',
         warning: '<path d="M8 3v6m0 3v1"/>',
         group: '<rect x="2" y="2" width="12" height="5" rx="1"/><rect x="2" y="9" width="12" height="5" rx="1"/><path d="M5 4.5h5M5 11.5h5"/>',
-        chevron: '<path d="M4 6l4 4 4-4"/>',
     };
     const text = {
         save: '照合済みにする', clear: '未照合に戻す', saving: 'メモを保存中',
         failed: 'メモを保存できませんでした', unknown: 'メモの保存結果を確認できません。再読み込みして確認してください。',
-        group: '金融機関別にグループ化', flat: 'グループ化を解除', finishEdit: '編集中の項目を閉じてから操作してください',
+        group: '日付・金融機関別にグループ化', flat: 'グループ化を解除', finishEdit: '編集中の項目を閉じてから操作してください',
     };
     const style = document.createElement('style');
     style.textContent = `
@@ -58,9 +57,8 @@
         #cf-detail-table tr.mf-grayout[data-mfr-unreconciled] > td.memo > .noform,
         #cf-detail-table tr.mf-grayout[data-mfr-unreconciled] > td.memo > .noform > span,
         #cf-detail-table .mfr-memo svg, #cf-detail-table .mfr-memo svg * { background-color: transparent; }
-        #cf-detail-table > tbody > tr[data-mfr-collapsed],
-        #cf-detail-table td.date[data-mfr-date-covered] { display: none !important; }
-        #cf-detail-table > tbody.list_body > tr > td.date[data-mfr-date-span] {
+        #cf-detail-table td[data-mfr-date-covered] { display: none !important; }
+        #cf-detail-table > tbody.list_body > tr > td[data-mfr-date-span] {
           position: relative; isolation: isolate; vertical-align: top !important; background-color: transparent !important; }
         #cf-detail-table .mfr-date-bands { position: absolute; z-index: -1; inset: 0; overflow: hidden;
           pointer-events: none; background: transparent !important; }
@@ -90,14 +88,8 @@
         #cf-detail-table td[data-mfr-memo] > .mfr-memo, .mfr-tools > .mfr-group-toggle {
           box-sizing: border-box; width: 22px; height: 22px; padding: 0;
           display: inline-grid; place-items: center; }
-        .mfr-tools > .mfr-group-toggle[aria-pressed=true] { color: #333; background: #eee; border-color: #ccc; }
+        .mfr-tools > .mfr-group-toggle[aria-pressed=true] { color: #fff; background: #555; border-color: #555; }
         .mfr-tools { display: flex; justify-content: end; margin: 0 0 3px; }
-        #cf-detail-table > tbody.list_body > tr.mfr-group > th {
-          background: #f5f5f5; text-align: left !important; padding: 2px 8px; }
-        #cf-detail-table tr.mfr-group > th > .mfr-disclosure {
-          display: flex; width: fit-content; max-width: 100%; margin: 0 auto 0 0;
-          justify-content: flex-start; text-align: left; font-weight: 600; }
-        .mfr-disclosure[aria-expanded=false] svg { transform: rotate(-90deg); }
         .mfr-announcer { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
     `;
     document.head.append(style);
@@ -174,7 +166,7 @@
         const transaction = pending.get(ed.id);
         const reconciled = (transaction?.previous ?? uncertain.get(ed.id) ?? state.saved) === '*';
         ed.row.toggleAttribute('data-mfr-unreconciled', !reconciled);
-        dateBandsByRow.get(ed.row)?.band.toggleAttribute('data-mfr-date-orange', !reconciled);
+        for (const band of dateBandsByRow.get(ed.row) ?? []) band.toggleAttribute('data-mfr-date-orange', !reconciled);
         const button = state.button;
         if (!button) return;
         const unknown = uncertain.has(ed.id);
@@ -381,7 +373,7 @@
     // Grouping is a projection of the latest native flat sort. Keep the original
     // tbody and transaction nodes; remove the projection during native table work.
     const collator = new Intl.Collator('ja');
-    const collapsed = new Set();
+    let datesAscending = true;
     let grouped = cashFlow;
     let view = null;
     let selection = { column: 'date', ascending: true };
@@ -420,7 +412,7 @@
     const labelAccount = name => ({ key: `label:${name}`, name });
     function accountCell(row) { return row.cells[4]; }
     function transfer(cell) {
-        return !!cell?.querySelector('.transfer_account_box') ||
+        return !!cell?.querySelector('.transfer_account_box,.transfer_account_box_02') ||
             !!cell?.parentElement.querySelector('.js-switch-transfer.onchange');
     }
     function titleOf(cell) { return (cell?.getAttribute('data-original-title') || cell?.title || '').trim(); }
@@ -436,7 +428,7 @@
         const name = cell?.matches('td.note.calc') && titleOf(cell);
         return name ? labelAccount(name) : fallback;
     }
-    function bucketsFor(rows) {
+    function identifyAccounts(rows) {
         const ordinary = new Map();
         const names = new Map();
         for (const row of rows) {
@@ -448,7 +440,6 @@
             if (!names.has(account.name)) names.set(account.name, new Set());
             names.get(account.name).add(account.key);
         }
-        const buckets = new Map();
         for (const row of rows) {
             let account = ordinary.get(row);
             if (!account) {
@@ -460,11 +451,9 @@
                     ? { name: source, key: keys?.values().next().value ?? labelAccount(source).key }
                     : transferFallback;
             }
-            if (!buckets.has(account.key)) buckets.set(account.key, { ...account, rows: [] });
-            buckets.get(account.key).rows.push(row);
+            ordinary.set(row, account);
         }
-        return [...buckets.values()].sort((a, b) => collator.compare(a.name, b.name) ||
-            (a.key < b.key ? -1 : Number(a.key > b.key)));
+        return ordinary;
     }
     function arrange(body, nodes) {
         let before = null;
@@ -485,8 +474,6 @@
     function flatten(v) {
         syncRows(v);
         if (!v.projected) return;
-        for (const row of v.groups.values()) row.remove();
-        for (const row of v.order) row.removeAttribute('data-mfr-collapsed');
         arrange(v.body, v.order);
         v.projected = false;
     }
@@ -534,7 +521,7 @@
     // non-interactive background band for each visible row instead.
     const dateBandsByRow = new Map();
     const dateLayers = new Map();
-    let hoverBand = null;
+    let hoverBands = [];
     let redirectedHover = null;
     let pointer = null;
     function updateRedirectedHover(anchor, row, band) {
@@ -555,26 +542,27 @@
         row.setAttribute('data-mfr-hover-forward', '');
         redirectedHover = { anchor, row };
     }
-    function setDateHover(band) {
-        if (band === hoverBand) return;
-        hoverBand?.removeAttribute('data-mfr-date-hover');
-        hoverBand = band;
-        hoverBand?.setAttribute('data-mfr-date-hover', '');
+    function setDateHover(bands = []) {
+        const next = [...bands];
+        if (next.length === hoverBands.length && next.every((band, i) => band === hoverBands[i])) return;
+        for (const band of hoverBands) band.removeAttribute('data-mfr-date-hover');
+        for (const band of next) band.setAttribute('data-mfr-date-hover', '');
+        hoverBands = next;
     }
     function updateDateHover(target, y) {
         const cell = target?.closest?.('td[data-mfr-date-span]');
         const rows = dateLayers.get(cell)?.rows;
         const nativeRow = target?.closest?.(ROW);
         const row = rows ? rows.find(row => row.getBoundingClientRect().bottom > y) : nativeRow;
-        const band = dateBandsByRow.get(row)?.band ?? null;
-        if (band && !band.hasAttribute('data-mfr-date-orange') && row === nativeRow && row.cells[2]) {
+        const bands = dateBandsByRow.get(row);
+        if (bands && !row.hasAttribute('data-mfr-unreconciled') && row === nativeRow && row.cells[2]) {
             const color = getComputedStyle(row.cells[2]).backgroundColor;
             if (color !== 'rgba(0, 0, 0, 0)' && color !== getComputedStyle(row).backgroundColor) {
-                band.style.setProperty('--mfr-date-hover-color', color);
+                for (const band of bands) band.style.setProperty('--mfr-date-hover-color', color);
             }
         }
-        updateRedirectedHover(rows?.[0], rows ? row : null, band);
-        setDateHover(band);
+        updateRedirectedHover(rows?.[0], rows ? row : null, bands?.values().next().value);
+        setDateHover(bands);
     }
     document.addEventListener('pointermove', event => {
         if (event.pointerType === 'touch') return;
@@ -585,7 +573,7 @@
         if (event.relatedTarget) return;
         pointer = null;
         updateRedirectedHover(null, null);
-        setDateHover(null);
+        setDateHover();
     }, { capture: true, passive: true });
     function syncDateHover() {
         if (pointer) updateDateHover(document.elementFromPoint(pointer.x, pointer.y), pointer.y);
@@ -596,20 +584,23 @@
     }
     const dateBandResize = new ResizeObserver(entries => {
         for (const { target } of entries) {
-            const info = dateBandsByRow.get(target);
-            if (info) sizeDateBand(target, info.band);
+            for (const band of dateBandsByRow.get(target) ?? []) sizeDateBand(target, band);
         }
         syncDateHover();
     });
     function syncDateBands(runs) {
         for (const [cell, layer] of dateLayers) {
             const next = runs.get(cell);
-            if (next?.length === layer.rows.length && next.every((row, i) => row === layer.rows[i])) continue;
-            for (const row of layer.rows) {
-                dateBandResize.unobserve(row);
-                if (hoverBand === dateBandsByRow.get(row)?.band) setDateHover(null);
-                dateBandsByRow.delete(row);
-            }
+            if (layer.node.parentNode === cell && next?.length === layer.rows.length &&
+                next.every((row, i) => row === layer.rows[i])) continue;
+            layer.rows.forEach((row, index) => {
+                const bands = dateBandsByRow.get(row);
+                bands.delete(layer.node.children[index]);
+                if (!bands.size) {
+                    dateBandResize.unobserve(row);
+                    dateBandsByRow.delete(row);
+                }
+            });
             layer.node.remove();
             dateLayers.delete(cell);
         }
@@ -622,54 +613,72 @@
                 for (const row of rows) {
                     const band = document.createElement('div');
                     band.className = 'mfr-date-band';
-                    dateBandsByRow.set(row, { band });
+                    if (!dateBandsByRow.has(row)) {
+                        dateBandsByRow.set(row, new Set());
+                        dateBandResize.observe(row, { box: 'border-box' });
+                    }
+                    dateBandsByRow.get(row).add(band);
                     node.append(band);
-                    dateBandResize.observe(row, { box: 'border-box' });
                 }
                 cell.prepend(node);
                 layer = { node, rows };
                 dateLayers.set(cell, layer);
             }
-            for (const row of rows) {
-                const { band } = dateBandsByRow.get(row);
+            rows.forEach((row, index) => {
+                const band = layer.node.children[index];
                 const base = getComputedStyle(row).backgroundColor;
                 const color = base === 'rgba(0, 0, 0, 0)' ? '' : base;
                 band.style.setProperty('--mfr-date-bg', color);
                 band.toggleAttribute('data-mfr-date-orange', row.hasAttribute('data-mfr-unreconciled'));
                 sizeDateBand(row, band);
-            }
+            });
         }
         syncDateHover();
     }
-    // Preserve every original date cell. Only non-editable cells with the same
+    function dateKey(row) {
+        const cell = row.cells[1];
+        if (!cell?.matches('td.date')) return null;
+        const editableDate = cell.classList.contains('form-switch-td') && row.querySelector('.js-form-field-updated-at')?.value;
+        const parts = (editableDate || cell.dataset.tableSortableValue)?.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})(?:-|$)/);
+        return parts ? `${parts[1]}/${parts[2].padStart(2, '0')}/${parts[3].padStart(2, '0')}` : null;
+    }
+    // Preserve every original date and account cell. Only non-editable cells with the same
     // calendar date are eligible; the native sort key also contains a row suffix.
     function updateDateSpans(v, enabled = true) {
         const next = new Map();
         const runs = new Map();
-        let run = [];
-        let date;
-        function finish() {
-            if (run.length > 1) {
-                next.set(run[0], run.length);
-                runs.set(run[0], run.map(cell => cell.parentElement));
-                for (const cell of run.slice(1)) next.set(cell, 0);
+        function collect(index, keyFor) {
+            let run = [];
+            let previous;
+            function finish() {
+                if (run.length > 1) {
+                    next.set(run[0], run.length);
+                    runs.set(run[0], run.map(cell => cell.parentElement));
+                    for (const cell of run.slice(1)) next.set(cell, 0);
+                }
+                run = [];
             }
-            run = [];
-            date = undefined;
-        }
-        if (enabled) {
             for (const row of v.body.rows) {
                 if (!row.matches(ROW)) { finish(); continue; }
-                if (row.hidden || row.hasAttribute('data-mfr-collapsed') || getComputedStyle(row).display === 'none') continue;
-                const cell = row.cells[1];
-                const key = cell?.matches('td.date:not(.form-switch-td)') &&
+                if (row.hidden || getComputedStyle(row).display === 'none') continue;
+                const cell = row.cells[index];
+                const key = cell?.matches('td:not(.form-switch-td)') &&
                     !cell.querySelector('input, button, a, select, textarea, [contenteditable]') &&
-                    (!cell.hasAttribute('rowspan') || v.dateSpans.get(cell) > 1) && cell.colSpan === 1 &&
-                    cell.dataset.tableSortableValue?.match(/^(\d{4}\/\d{2}\/\d{2})(?:-|$)/)?.[1];
-                if (!key || key !== date) finish();
-                if (key) { date = key; run.push(cell); }
+                    (!cell.hasAttribute('rowspan') || v.dateSpans.get(cell) > 1) && cell.colSpan === 1 && keyFor(row);
+                if (!key || key !== previous) finish();
+                if (key) run.push(cell);
+                previous = key;
             }
             finish();
+        }
+        if (enabled) {
+            collect(1, dateKey);
+            if (v.projected) collect(4, row => {
+                const account = v.accounts.get(row);
+                const date = dateKey(row);
+                return date && account && account !== fallback && account !== transferFallback &&
+                    !transfer(accountCell(row)) && JSON.stringify([date, account.key]);
+            });
         }
         for (const [cell, count] of v.dateSpans) {
             if (next.get(cell) === count) continue;
@@ -689,57 +698,25 @@
         syncDateBands(runs);
         alignDates(v);
     }
-    function groupHeader(v, group, span) {
-        let header = v.groups.get(group.key);
-        if (!header) {
-            header = document.createElement('tr');
-            header.className = 'mfr-group';
-            const cell = document.createElement('th');
-            const button = control('mfr-disclosure', 'chevron', group.name);
-            const name = document.createElement('span');
-            name.textContent = group.name;
-            button.append(name);
-            button.addEventListener('click', event => {
-                event.stopPropagation();
-                if (!canChangeGrouping(v)) return;
-                if (collapsed.has(group.key)) collapsed.delete(group.key);
-                else collapsed.add(group.key);
-                project(v);
-            });
-            cell.append(button);
-            header.append(cell);
-            v.groups.set(group.key, header);
-        }
-        header.firstElementChild.colSpan = span;
-        const open = !collapsed.has(group.key);
-        const button = header.querySelector('button');
-        button.setAttribute('aria-expanded', String(open));
-        label(button, `${group.name}：${open ? '折りたたむ' : '展開する'}`);
-        return header;
-    }
     function project(v) {
         if (v !== view || !v.body.isConnected || focusedEditor(v.table)) return;
         const accountHeader = headers(v.table).find(th => column(th) === 'serv');
-        const validBody = [...v.body.rows].every(row => row.matches(ROW) || row.classList.contains('mfr-group'));
+        const validBody = [...v.body.rows].every(row => row.matches(ROW));
         if (!grouped || !validBody || !v.order.length || accountHeader?.cellIndex !== 4 ||
             v.table.tBodies.length !== 1 || native.tabledata[v.table.id]?.pagesize) {
             flatten(v);
             updateDateSpans(v);
             return;
         }
-        const nodes = [];
-        const keys = new Set();
-        for (const group of bucketsFor(v.order)) {
-            keys.add(group.key);
-            const header = groupHeader(v, group, v.table.tHead.rows[0].cells.length);
-            header.hidden = group.rows.every(row => row.style.display === 'none' || row.hidden);
-            nodes.push(header, ...group.rows);
-            for (const row of group.rows) row.toggleAttribute('data-mfr-collapsed', collapsed.has(group.key));
-        }
-        for (const [key, header] of v.groups) {
-            if (!keys.has(key)) { header.remove(); v.groups.delete(key); }
-        }
-        arrange(v.body, nodes);
+        v.accounts = identifyAccounts(v.order);
+        const nodes = v.order.map(row => ({ row, date: dateKey(row), account: v.accounts.get(row) }));
+        nodes.sort((a, b) => {
+            if (!a.date || !b.date) return Number(!a.date) - Number(!b.date);
+            if (a.date !== b.date) return (a.date < b.date ? -1 : 1) * (datesAscending ? 1 : -1);
+            return collator.compare(a.account.name, b.account.name) ||
+                (a.account.key < b.account.key ? -1 : Number(a.account.key > b.account.key));
+        });
+        arrange(v.body, nodes.map(({ row }) => row));
         v.projected = true;
         updateDateSpans(v);
     }
@@ -891,6 +868,7 @@
                 const result = method.call(this, arg, ...args);
                 if (name === 'sort' && arg === clickedHeader && !v.settingSort) {
                     selection = readSort(v.table) || selection;
+                    if (selection.column === 'date') datesAscending = selection.ascending;
                 }
                 return result;
             } finally {
@@ -916,7 +894,7 @@
             if (view) updateDateSpans(view, false);
             if (view?.body.isConnected) flatten(view);
             view?.tools?.remove();
-            view = { table, body, head: table.tHead, order: [], groups: new Map(), dateSpans: new Map(), projected: false };
+            view = { table, body, head: table.tHead, order: [], accounts: null, dateSpans: new Map(), projected: false };
         }
         const v = view;
         const changed = syncRows(v);
@@ -942,8 +920,8 @@
             refresh();
         });
     }
-    const owns = node => node.nodeType === 1 && (node.matches('.mfr-tools,.mfr-group,.mfr-button') ||
-        !!node.closest('.mfr-tools,.mfr-group,.mfr-button'));
+    const owns = node => node.nodeType === 1 && (node.matches('.mfr-tools,.mfr-date-bands,.mfr-button') ||
+        !!node.closest('.mfr-tools,.mfr-date-bands,.mfr-button'));
     let root;
     const observer = new MutationObserver(records => {
         if (!root?.isConnected || records.some(record => {
