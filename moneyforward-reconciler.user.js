@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MoneyForward Reconciler
 // @namespace    moneyforward-reconciler
-// @version      1.1.0
+// @version      1.1.1
 // @description  Beancount reconciliation, oldest-first sorting, and account groups for MoneyForward ME.
 // @match        https://moneyforward.com/cf
 // @match        https://moneyforward.com/cf?*
@@ -49,31 +49,21 @@
         #cf-detail-table > tbody > tr[data-mfr-unreconciled] > td { background-color: #fdefe2; }
         /* Native grayed-out rows give nested text blocks a separate gray background.
            Clear those display backgrounds without changing controls or text colors. */
-        #cf-detail-table tr.mf-grayout[data-mfr-unreconciled] > td.date:not([data-mfr-date-span]) > div,
-        #cf-detail-table tr.mf-grayout[data-mfr-unreconciled] > td.date:not([data-mfr-date-span]) > div > span,
+        #cf-detail-table tr.mf-grayout[data-mfr-unreconciled] > td.date > div,
+        #cf-detail-table tr.mf-grayout[data-mfr-unreconciled] > td.date > div > span,
         #cf-detail-table tr.mf-grayout[data-mfr-unreconciled] > :is(td.content, td.amount) > div,
         #cf-detail-table tr.mf-grayout[data-mfr-unreconciled] > :is(td.content, td.amount) > div :is(div, span),
         #cf-detail-table tr.mf-grayout[data-mfr-unreconciled] > td.calc > :is(.transfer_account_box, .transfer_account_box_02, .js-switch-transfer),
         #cf-detail-table tr.mf-grayout[data-mfr-unreconciled] > td.memo > .noform,
         #cf-detail-table tr.mf-grayout[data-mfr-unreconciled] > td.memo > .noform > span,
         #cf-detail-table .mfr-memo svg, #cf-detail-table .mfr-memo svg * { background-color: transparent; }
-        #cf-detail-table td[data-mfr-date-covered] { display: none !important; }
-        #cf-detail-table > tbody.list_body > tr > td[data-mfr-date-span] {
-          position: relative; isolation: isolate; vertical-align: top !important; background-color: transparent !important; }
-        #cf-detail-table .mfr-date-bands { position: absolute; z-index: -1; inset: 0; overflow: hidden;
-          pointer-events: none; background: transparent !important; }
-        #cf-detail-table .mfr-date-band { display: block; background: var(--mfr-date-bg, #fff) !important; }
-        #cf-detail-table .mfr-date-band[data-mfr-date-hover] { background: var(--mfr-date-hover-color, #f5f5f5) !important; }
-        #cf-detail-table .mfr-date-band[data-mfr-date-orange] { background: #fdefe2 !important; }
-        #cf-detail-table.table-hover > tbody.list_body > tr[data-mfr-hover-suppress]:not([data-mfr-unreconciled]) > td:not([data-mfr-date-span]) {
-          background-color: var(--mfr-row-rest-color, transparent); }
-        #cf-detail-table.table-hover > tbody.list_body > tr[data-mfr-hover-forward]:not([data-mfr-unreconciled]) > td:not([data-mfr-date-span]) {
-          background-color: var(--mfr-row-hover-color, #f5f5f5); }
-        #cf-detail-table td.date[data-mfr-date-span] > div[data-mfr-date-aligned] {
-          position: relative; transform: translateY(calc(var(--mfr-date-midpoint) - 50%));
+        /* Keep native cell geometry; visually join matching cells only. */
+        #cf-detail-table td[data-mfr-joined-before] { border-top-color: transparent !important; }
+        #cf-detail-table td[data-mfr-joined-after] { border-bottom-color: transparent !important; }
+        #cf-detail-table td[data-mfr-joined-before], #cf-detail-table td[data-mfr-joined-before] * {
+          color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important;
         }
-        #cf-detail-table td.date[data-mfr-date-span] > div[data-mfr-date-aligned],
-        #cf-detail-table td.date[data-mfr-date-span] > div[data-mfr-date-aligned] > span { background: transparent !important; }
+        #cf-detail-table td[data-mfr-joined-before] * { background-color: transparent !important; }
         #cf-detail-table > tbody.list_body > tr > td.memo[data-mfr-memo] {
           position: relative; padding-right: 30px !important; cursor: default; }
         #cf-detail-table td.memo[data-mfr-memo] > .noform > .icon-pencil { display: none !important; }
@@ -166,7 +156,6 @@
         const transaction = pending.get(ed.id);
         const reconciled = (transaction?.previous ?? uncertain.get(ed.id) ?? state.saved) === '*';
         ed.row.toggleAttribute('data-mfr-unreconciled', !reconciled);
-        for (const band of dateBandsByRow.get(ed.row) ?? []) band.toggleAttribute('data-mfr-date-orange', !reconciled);
         const button = state.button;
         if (!button) return;
         const unknown = uncertain.has(ed.id);
@@ -477,164 +466,6 @@
         arrange(v.body, v.order);
         v.projected = false;
     }
-    // Center the original date display inside the height of the first transaction,
-    // not the full span. Row observation also handles wrapping and viewport changes.
-    const alignedDates = new Map();
-    const dateResize = new ResizeObserver(entries => {
-        for (const { target } of entries) {
-            const content = alignedDates.get(target);
-            if (content) sizeDate(target, content);
-        }
-    });
-    function sizeDate(row, content) {
-        const cell = getComputedStyle(content.parentElement);
-        const margin = parseFloat(getComputedStyle(content).marginTop) || 0;
-        const inset = (parseFloat(cell.paddingTop) || 0) + (parseFloat(cell.borderTopWidth) || 0) / 2 + margin;
-        const midpoint = `${row.getBoundingClientRect().height / 2 - inset}px`;
-        if (content.style.getPropertyValue('--mfr-date-midpoint') !== midpoint) {
-            content.style.setProperty('--mfr-date-midpoint', midpoint);
-        }
-    }
-    function alignDates(v) {
-        const next = new Map();
-        for (const [cell, count] of v.dateSpans) {
-            if (count < 2) continue;
-            const content = [...cell.children].find(child => child.matches('div:not(.mfr-date-bands)'));
-            if (content) next.set(cell.parentElement, content);
-        }
-        for (const [row, content] of alignedDates) {
-            if (next.get(row) === content) continue;
-            dateResize.unobserve(row);
-            alignedDates.delete(row);
-            content.removeAttribute('data-mfr-date-aligned');
-            content.style.removeProperty('--mfr-date-midpoint');
-        }
-        for (const [row, content] of next) {
-            if (alignedDates.get(row) === content) continue;
-            alignedDates.set(row, content);
-            content.setAttribute('data-mfr-date-aligned', '');
-            sizeDate(row, content);
-            dateResize.observe(row, { box: 'border-box' });
-        }
-    }
-    // A real rowspan can only inherit :hover from its first row. Give it a
-    // non-interactive background band for each visible row instead.
-    const dateBandsByRow = new Map();
-    const dateLayers = new Map();
-    let hoverBands = [];
-    let redirectedHover = null;
-    let pointer = null;
-    function updateRedirectedHover(anchor, row, band) {
-        const previous = redirectedHover;
-        if (previous?.anchor === anchor && previous?.row === row) return;
-        if (previous) {
-            previous.anchor.removeAttribute('data-mfr-hover-suppress');
-            previous.anchor.style.removeProperty('--mfr-row-rest-color');
-            previous.row.removeAttribute('data-mfr-hover-forward');
-            previous.row.style.removeProperty('--mfr-row-hover-color');
-            redirectedHover = null;
-        }
-        if (!anchor || !row || anchor === row) return;
-        const color = band?.style.getPropertyValue('--mfr-date-hover-color');
-        anchor.style.setProperty('--mfr-row-rest-color', getComputedStyle(anchor).backgroundColor);
-        if (color) row.style.setProperty('--mfr-row-hover-color', color);
-        anchor.setAttribute('data-mfr-hover-suppress', '');
-        row.setAttribute('data-mfr-hover-forward', '');
-        redirectedHover = { anchor, row };
-    }
-    function setDateHover(bands = []) {
-        const next = [...bands];
-        if (next.length === hoverBands.length && next.every((band, i) => band === hoverBands[i])) return;
-        for (const band of hoverBands) band.removeAttribute('data-mfr-date-hover');
-        for (const band of next) band.setAttribute('data-mfr-date-hover', '');
-        hoverBands = next;
-    }
-    function updateDateHover(target, y) {
-        const cell = target?.closest?.('td[data-mfr-date-span]');
-        const rows = dateLayers.get(cell)?.rows;
-        const nativeRow = target?.closest?.(ROW);
-        const row = rows ? rows.find(row => row.getBoundingClientRect().bottom > y) : nativeRow;
-        const bands = dateBandsByRow.get(row);
-        if (bands && !row.hasAttribute('data-mfr-unreconciled') && row === nativeRow && row.cells[2]) {
-            const color = getComputedStyle(row.cells[2]).backgroundColor;
-            if (color !== 'rgba(0, 0, 0, 0)' && color !== getComputedStyle(row).backgroundColor) {
-                for (const band of bands) band.style.setProperty('--mfr-date-hover-color', color);
-            }
-        }
-        updateRedirectedHover(rows?.[0], rows ? row : null, bands?.values().next().value);
-        setDateHover(bands);
-    }
-    document.addEventListener('pointermove', event => {
-        if (event.pointerType === 'touch') return;
-        pointer = { x: event.clientX, y: event.clientY };
-        updateDateHover(event.target, pointer.y);
-    }, { capture: true, passive: true });
-    document.addEventListener('pointerout', event => {
-        if (event.relatedTarget) return;
-        pointer = null;
-        updateRedirectedHover(null, null);
-        setDateHover();
-    }, { capture: true, passive: true });
-    function syncDateHover() {
-        if (pointer) updateDateHover(document.elementFromPoint(pointer.x, pointer.y), pointer.y);
-    }
-    document.addEventListener('scroll', syncDateHover, { capture: true, passive: true });
-    function sizeDateBand(row, band) {
-        band.style.height = `${row.getBoundingClientRect().height}px`;
-    }
-    const dateBandResize = new ResizeObserver(entries => {
-        for (const { target } of entries) {
-            for (const band of dateBandsByRow.get(target) ?? []) sizeDateBand(target, band);
-        }
-        syncDateHover();
-    });
-    function syncDateBands(runs) {
-        for (const [cell, layer] of dateLayers) {
-            const next = runs.get(cell);
-            if (layer.node.parentNode === cell && next?.length === layer.rows.length &&
-                next.every((row, i) => row === layer.rows[i])) continue;
-            layer.rows.forEach((row, index) => {
-                const bands = dateBandsByRow.get(row);
-                bands.delete(layer.node.children[index]);
-                if (!bands.size) {
-                    dateBandResize.unobserve(row);
-                    dateBandsByRow.delete(row);
-                }
-            });
-            layer.node.remove();
-            dateLayers.delete(cell);
-        }
-        for (const [cell, rows] of runs) {
-            let layer = dateLayers.get(cell);
-            if (!layer) {
-                const node = document.createElement('div');
-                node.className = 'mfr-date-bands';
-                node.setAttribute('aria-hidden', 'true');
-                for (const row of rows) {
-                    const band = document.createElement('div');
-                    band.className = 'mfr-date-band';
-                    if (!dateBandsByRow.has(row)) {
-                        dateBandsByRow.set(row, new Set());
-                        dateBandResize.observe(row, { box: 'border-box' });
-                    }
-                    dateBandsByRow.get(row).add(band);
-                    node.append(band);
-                }
-                cell.prepend(node);
-                layer = { node, rows };
-                dateLayers.set(cell, layer);
-            }
-            rows.forEach((row, index) => {
-                const band = layer.node.children[index];
-                const base = getComputedStyle(row).backgroundColor;
-                const color = base === 'rgba(0, 0, 0, 0)' ? '' : base;
-                band.style.setProperty('--mfr-date-bg', color);
-                band.toggleAttribute('data-mfr-date-orange', row.hasAttribute('data-mfr-unreconciled'));
-                sizeDateBand(row, band);
-            });
-        }
-        syncDateHover();
-    }
     function dateKey(row) {
         const cell = row.cells[1];
         if (!cell?.matches('td.date')) return null;
@@ -646,30 +477,23 @@
     // calendar date are eligible; the native sort key also contains a row suffix.
     function updateDateSpans(v, enabled = true) {
         const next = new Map();
-        const runs = new Map();
         function collect(index, keyFor) {
-            let run = [];
-            let previous;
-            function finish() {
-                if (run.length > 1) {
-                    next.set(run[0], run.length);
-                    runs.set(run[0], run.map(cell => cell.parentElement));
-                    for (const cell of run.slice(1)) next.set(cell, 0);
-                }
-                run = [];
-            }
+            let previousCell;
+            let previousKey;
             for (const row of v.body.rows) {
-                if (!row.matches(ROW)) { finish(); continue; }
+                if (!row.matches(ROW)) { previousKey = null; continue; }
                 if (row.hidden || getComputedStyle(row).display === 'none') continue;
                 const cell = row.cells[index];
                 const key = cell?.matches('td:not(.form-switch-td)') &&
                     !cell.querySelector('input, button, a, select, textarea, [contenteditable]') &&
-                    (!cell.hasAttribute('rowspan') || v.dateSpans.get(cell) > 1) && cell.colSpan === 1 && keyFor(row);
-                if (!key || key !== previous) finish();
-                if (key) run.push(cell);
-                previous = key;
+                    !cell.hasAttribute('rowspan') && cell.colSpan === 1 && keyFor(row);
+                if (key && key === previousKey) {
+                    next.set(previousCell, (next.get(previousCell) ?? 0) | 2);
+                    next.set(cell, 1);
+                }
+                previousKey = key;
+                previousCell = cell;
             }
-            finish();
         }
         if (enabled) {
             collect(1, dateKey);
@@ -680,23 +504,13 @@
                     !transfer(accountCell(row)) && JSON.stringify([date, account.key]);
             });
         }
-        for (const [cell, count] of v.dateSpans) {
-            if (next.get(cell) === count) continue;
-            if (count) {
-                cell.removeAttribute('rowspan');
-                cell.removeAttribute('data-mfr-date-span');
-            } else cell.removeAttribute('data-mfr-date-covered');
-        }
-        for (const [cell, count] of next) {
-            if (v.dateSpans.get(cell) === count) continue;
-            if (count) {
-                cell.rowSpan = count;
-                cell.setAttribute('data-mfr-date-span', '');
-            } else cell.setAttribute('data-mfr-date-covered', '');
+        for (const cell of new Set([...v.dateSpans.keys(), ...next.keys()])) {
+            if (v.dateSpans.get(cell) === next.get(cell)) continue;
+            const joined = next.get(cell) ?? 0;
+            cell.toggleAttribute('data-mfr-joined-before', (joined & 1) !== 0);
+            cell.toggleAttribute('data-mfr-joined-after', (joined & 2) !== 0);
         }
         v.dateSpans = next;
-        syncDateBands(runs);
-        alignDates(v);
     }
     function project(v) {
         if (v !== view || !v.body.isConnected || focusedEditor(v.table)) return;
@@ -920,8 +734,8 @@
             refresh();
         });
     }
-    const owns = node => node.nodeType === 1 && (node.matches('.mfr-tools,.mfr-date-bands,.mfr-button') ||
-        !!node.closest('.mfr-tools,.mfr-date-bands,.mfr-button'));
+    const owns = node => node.nodeType === 1 && (node.matches('.mfr-tools,.mfr-button') ||
+        !!node.closest('.mfr-tools,.mfr-button'));
     let root;
     const observer = new MutationObserver(records => {
         if (!root?.isConnected || records.some(record => {

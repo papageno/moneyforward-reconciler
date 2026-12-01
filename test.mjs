@@ -53,6 +53,7 @@ const html = `<!doctype html><meta charset="utf-8"><style>
     [data-icon]::before{content:attr(data-icon)} #cf-detail-table td.memo{padding:4px!important}
     .icon-pencil{float:right;width:10px;height:10px}
     .table-hover tbody tr:hover>td{background-color:#f5f5f5}
+    .table td.date{vertical-align:middle}.table td.note.calc{vertical-align:top;padding-top:9px}
     .mf-grayout,.mf-grayout *,.mf-grayout i{background:#f8f9f9;color:#b9b9b9}
     </style>
     <main id="main-container"><div class="js-saving">保存中</div><div class="js-saved">保存済み</div>
@@ -216,7 +217,7 @@ try {
     // memo and then throws before switching off its spinner.
     const replacement = JSON.stringify(row(1, '06', 40, '東京銀行 支店A', ''));
     scenarios.push([200, `
-        if (document.querySelector('.mfr-group,[data-mfr-date-span]')) throw new Error('non-native rows or spans');
+        if (document.querySelector('[data-mfr-joined-before],[data-mfr-joined-after]')) throw new Error('non-native cell styles');
         Table.sort(document.querySelector('#cf-detail-table'), {col:3, sorttype:Sort.numeric});
         if (document.querySelector('.mfr-group')) throw new Error('projection resumed during the response');
         $('#js-transaction-1').replaceWith(${replacement});
@@ -322,67 +323,60 @@ try {
         }
         document.querySelector('th.date').click();
     });
-    await page.waitForFunction(() => !!document.querySelector('td.date[rowspan]'));
+    await page.waitForFunction(() => !!document.querySelector('td.date[data-mfr-joined-before]'));
     assert(await dateCell(6).isVisible()); // Editable, never hidden by a span.
     const hoverFilter = page.locator('#cf-detail-table th.lctg select');
     await hoverFilter.selectOption('/食費/');
-    await page.waitForFunction(() => document.querySelector('#js-transaction-1 td.date').rowSpan === 2);
-    assert(!(await dateCell(3).isVisible()));
+    await page.waitForFunction(() => document.querySelector('#js-transaction-1 td.date').hasAttribute('data-mfr-joined-after'));
+    const repeated = (cell) => cell.evaluate(td => getComputedStyle(td).color === 'rgba(0, 0, 0, 0)');
+    assert(await repeated(dateCell(3)));
     const columnsAligned = () => page.evaluate(() => {
         const left = id => document.querySelector(`#js-transaction-${id} td.content`).getBoundingClientRect().left;
         return left(1) === left(3);
     });
     assert(await columnsAligned());
-    const centeredOnFirstRow = () => {
-        const row = document.querySelector('#js-transaction-1');
-        const date = row.querySelector('td.date span');
-        const middle = e => { const r = e.getBoundingClientRect(); return r.top + r.height / 2; };
-        return Math.abs(middle(date) - middle(row)) < 2;
+    const nativeLabelPosition = ([id, index, newHeight]) => {
+        const cell = document.querySelector(`#js-transaction-${id}`).cells[index];
+        if (newHeight) cell.parentElement.cells[2].style.height = newHeight;
+        const range = document.createRange();
+        range.selectNodeContents(cell);
+        const offset = () => range.getBoundingClientRect().top - cell.getBoundingClientRect().top;
+        const grouped = offset();
+        const attrs = ['data-mfr-joined-before', 'data-mfr-joined-after'].filter(a => cell.hasAttribute(a));
+        for (const a of attrs) cell.removeAttribute(a);
+        const native = offset();
+        for (const a of attrs) cell.setAttribute(a, '');
+        return cell.rowSpan === 1 && Math.abs(native - grouped) < 0.1;
     };
-    await page.waitForFunction(centeredOnFirstRow);
-    await page.locator('#js-transaction-1 td.content').evaluate(cell => { cell.innerHTML += '<br>複数行<br>複数行'; });
-    await page.waitForFunction(centeredOnFirstRow);
-    const bands = dateCell(1).locator('.mfr-date-band');
-    const bandColors = () => bands.evaluateAll(nodes => nodes.map(node => getComputedStyle(node).backgroundColor));
-    assert.deepEqual(await bandColors(), ['rgb(253, 239, 226)', 'rgb(253, 239, 226)']);
+    assert(await page.evaluate(nativeLabelPosition, [1, 1, '90px']));
+    const bg = cell => cell.evaluate(td => getComputedStyle(td).backgroundColor);
+    assert.equal(await bg(dateCell(1)), 'rgb(253, 239, 226)');
+    assert.equal(await bg(dateCell(3)), 'rgb(253, 239, 226)');
     await page.evaluate(() => {
         for (const id of [1, 3]) document.querySelector(`#js-transaction-${id} .v_memo`).defaultValue = '*';
     });
-    await page.waitForFunction(() => !document.querySelector('#js-transaction-1 td.date [data-mfr-date-orange]'));
+    await page.waitForFunction(() => !document.querySelector('#js-transaction-1').hasAttribute('data-mfr-unreconciled'));
     await page.locator('#js-transaction-1 td.content').hover();
-    assert.deepEqual(await bandColors(), ['rgb(245, 245, 245)', 'rgb(248, 249, 249)']);
-    assert.equal(await dateCell(1).evaluate(cell => getComputedStyle(cell).backgroundColor), 'rgba(0, 0, 0, 0)');
-    await page.locator('#js-transaction-3 td.content').hover();
-    assert.deepEqual(await bandColors(), ['rgb(255, 255, 255)', 'rgb(245, 245, 245)']);
-    const secondDateCoords = await page.evaluate(() => {
-        const date = document.querySelector('#js-transaction-1 td.date').getBoundingClientRect();
-        const row = document.querySelector('#js-transaction-3').getBoundingClientRect();
-        return { x: date.left + date.width / 2, y: row.top + row.height / 2 };
-    });
-    await page.mouse.move(secondDateCoords.x, secondDateCoords.y);
-    assert.deepEqual(await bandColors(), ['rgb(255, 255, 255)', 'rgb(245, 245, 245)']);
-    const contentsBg = id => page.locator(`#js-transaction-${id} td.content`).evaluate(cell => getComputedStyle(cell).backgroundColor);
-    assert.notEqual(await contentsBg(1), 'rgb(245, 245, 245)');
-    assert.equal(await contentsBg(3), 'rgb(245, 245, 245)');
-    assert(await bands.evaluateAll(nodes => nodes.every((node, i) => {
-        const row = document.querySelector(`#js-transaction-${[1, 3][i]}`);
-        return Math.abs(node.getBoundingClientRect().height - row.getBoundingClientRect().height) < 1;
-    })));
+    assert.equal(await bg(dateCell(1)), 'rgb(245, 245, 245)');
+    assert.notEqual(await bg(dateCell(3)), 'rgb(245, 245, 245)');
+    await dateCell(3).hover();
+    assert.notEqual(await bg(dateCell(1)), 'rgb(245, 245, 245)');
+    assert.equal(await bg(dateCell(3)), 'rgb(245, 245, 245)');
+    assert.equal(await bg(page.locator('#js-transaction-3 td.content')), 'rgb(245, 245, 245)');
     await page.mouse.move(0, 0);
-    assert.deepEqual(await bandColors(), ['rgb(255, 255, 255)', 'rgb(248, 249, 249)']);
     assert.equal(await transferRow.locator('td.content span').evaluate(node => getComputedStyle(node).backgroundColor), 'rgb(248, 249, 249)');
     await hoverFilter.selectOption('');
     await groupToggle.click();
-    assert.equal(await dateCell(1).getAttribute('rowspan'), '3');
+    assert(await repeated(dateCell(2)));
+    assert(await repeated(dateCell(3)));
     await amount.click();
-    assert.equal(await dateCell(2).getAttribute('rowspan'), '2');
-    assert(await dateCell(3).isVisible()); // Different date between the equal dates.
+    assert(await repeated(dateCell(1)));
+    assert(!(await repeated(dateCell(3)))); // Different date between the equal dates.
     await page.locator('#cf-detail-table th.lctg select').selectOption('/食費/');
-    assert.equal(await dateCell(1).getAttribute('rowspan'), '2'); // Ignore intervening filtered row.
-    assert(!(await dateCell(3).isVisible()));
+    assert(await repeated(dateCell(3))); // Ignore intervening filtered row.
     assert(await columnsAligned());
     await page.locator('#cf-detail-table th.lctg select').selectOption('');
-    assert(await dateCell(3).isVisible());
+    assert(!(await repeated(dateCell(3))));
 
     await load('/cf');
     const groupedFixture = [row(11, '02', 70, '西銀行', '*'), row(12, '02', 20, 'あお銀行', '*'),
@@ -391,24 +385,24 @@ try {
         row(17, '02', 80, '同名', '', 'manual')].join('');
     await page.locator('#cf-detail-table tbody').evaluate((body, rows) => { body.innerHTML = rows; }, groupedFixture);
     const account = id => page.locator(`#js-transaction-${id} td`).nth(4);
-    await page.waitForFunction(() => document.querySelector('#js-transaction-11')?.cells[4].rowSpan === 2);
+    await page.waitForFunction(() => document.querySelector('#js-transaction-11')?.cells[4].hasAttribute('data-mfr-joined-after'));
     assert.deepEqual(await ids(), [12, 11, 13, 14, 16, 17, 15]);
-    assert.equal(await dateCell(12).getAttribute('rowspan'), '6');
-    assert.equal(await account(11).getAttribute('rowspan'), '2');
-    assert(!(await account(13).isVisible()));
-    for (const id of [14, 15, 16, 17]) assert(await account(id).isVisible());
+    assert(await repeated(dateCell(17)));
+    assert(await repeated(account(13)));
+    for (const id of [11, 14, 15, 16, 17]) assert(!(await repeated(account(id))));
     assert(await account(14).locator('.transfer_account_box').isVisible());
-    assert.equal(await account(11).locator('.mfr-date-band').count(), 2);
+    assert(await page.evaluate(nativeLabelPosition, [12, 1]));
+    assert(await page.evaluate(nativeLabelPosition, [11, 4, '90px']));
     await amount.click();
     assert.deepEqual(await ids(), [12, 11, 13, 14, 16, 17, 15]);
     await amount.click();
     assert.deepEqual(await ids(), [12, 14, 13, 11, 16, 17, 15]);
-    assert.equal(await account(13).getAttribute('rowspan'), '2');
+    assert(await repeated(account(11)));
+    assert(await page.evaluate(nativeLabelPosition, [13, 4]));
     await date.click();
     assert.equal((await ids())[0], 15); // Date header still reverses the outer groups.
     await groupToggle.click();
-    assert.equal(await account(11).getAttribute('rowspan'), null);
-    assert.equal(await account(13).getAttribute('rowspan'), null);
+    assert.equal(await page.locator('td:not(.date):is([data-mfr-joined-before],[data-mfr-joined-after])').count(), 0);
     for (const id of [11, 13, 14, 15, 16, 17]) assert(await account(id).isVisible());
 
     await load('/accounts/show/fixture');
