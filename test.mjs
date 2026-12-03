@@ -486,7 +486,12 @@ try {
         await page.locator('#js-transaction-3 td.amount .mfr-copy').click();
         const positive = page.locator('#js-transaction-2 td.amount .mfr-copy');
         await positive.press('Enter');
-        assert.deepEqual(await page.evaluate(() => window.copied), ['入力後', '1,234', '90']);
+        const dateCell = page.locator('#js-transaction-2 td.date');
+        assert.equal(await dateCell.locator('span').textContent(), '2026-02-02');
+        assert.equal(await dateCell.getAttribute('data-table-sortable-value'), '2026/02/02-2');
+        await dateCell.hover();
+        await dateCell.locator('.mfr-copy').click();
+        assert.deepEqual(await page.evaluate(() => window.copied), ['入力後', '1,234', '90', '2026-02-02']);
         assert.equal(writes.length, beforeCopy);
     }
     assert.deepEqual(errors, []);

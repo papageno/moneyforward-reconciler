@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MoneyForward Reconciler
 // @namespace    moneyforward-reconciler
-// @version      1.2.0
+// @version      1.3.0
 // @description  Beancount reconciliation, oldest-first sorting, and account groups for MoneyForward ME.
 // @match        https://moneyforward.com/cf
 // @match        https://moneyforward.com/cf?*
@@ -44,7 +44,8 @@
         save: '照合済みにする', clear: '未照合に戻す', saving: 'メモを保存中',
         failed: 'メモを保存できませんでした', unknown: 'メモの保存結果を確認できません。再読み込みして確認してください。',
         group: '日付・金融機関別にグループ化', flat: 'グループ化を解除', finishEdit: '編集中の項目を閉じてから操作してください',
-        copyContent: '内容をコピー', copyAmount: '金額をコピー（符号なし）', copied: 'コピーしました', copyFailed: 'コピーできませんでした',
+        copyDate: '日付をコピー', copyContent: '内容をコピー', copyAmount: '金額をコピー（符号なし）',
+        copied: 'コピーしました', copyFailed: 'コピーできませんでした',
     };
     const style = document.createElement('style');
     style.textContent = `
@@ -62,10 +63,13 @@
         /* Keep native cell geometry; visually join matching cells only. */
         #cf-detail-table td[data-mfr-joined-before] { border-top-color: transparent !important; }
         #cf-detail-table td[data-mfr-joined-after] { border-bottom-color: transparent !important; }
-        #cf-detail-table td[data-mfr-joined-before], #cf-detail-table td[data-mfr-joined-before] * {
+        #cf-detail-table td[data-mfr-joined-before],
+        #cf-detail-table td[data-mfr-joined-before] > :not(.mfr-copy),
+        #cf-detail-table td[data-mfr-joined-before] > :not(.mfr-copy) * {
           color: transparent !important; -webkit-text-fill-color: transparent !important; text-shadow: none !important;
         }
-        #cf-detail-table td[data-mfr-joined-before] * { background-color: transparent !important; }
+        #cf-detail-table td[data-mfr-joined-before] > :not(.mfr-copy),
+        #cf-detail-table td[data-mfr-joined-before] > :not(.mfr-copy) * { background-color: transparent !important; }
         #cf-detail-table > tbody.list_body > tr > td.memo[data-mfr-memo] {
           position: relative; padding-right: 30px !important; cursor: default; }
         #cf-detail-table td.memo[data-mfr-memo] > .noform > .icon-pencil { display: none !important; }
@@ -73,7 +77,7 @@
         #cf-detail-table td[data-mfr-memo]:has(> .form:not(.hide)) > .mfr-memo { visibility: hidden; }
         #cf-detail-table > tbody.list_body > tr > td[data-mfr-copy] { position: relative; }
         #cf-detail-table td[data-mfr-copy] > .mfr-copy {
-          position: absolute; z-index: 3; inset-inline-end: 3px; inset-block-start: 2px;
+          position: absolute; z-index: 3; inset-inline-end: 3px; inset-block-start: 2px; color: #5a5a5a;
           background: #fff; border-color: #ccc; opacity: 0; pointer-events: none; }
         #cf-detail-table td[data-mfr-copy]:hover > .mfr-copy,
         #cf-detail-table td[data-mfr-copy] > .mfr-copy:focus-visible { opacity: 1; pointer-events: auto; }
@@ -144,17 +148,30 @@
         // the sign or text from the adjacent transfer label.
         return value.normalize('NFKC').match(/^[+\-−]?(\d+|\d{1,3}(?:,\d{3})+)$/)?.[1];
     }
+    function isoDate(row) {
+        return dateKey(row)?.replaceAll('/', '-');
+    }
     function installCopy(row) {
-        for (const [index, selector, amount, title] of [[2, 'td.content', false, text.copyContent], [3, 'td.amount', true, text.copyAmount]]) {
+        for (const [index, kind, title] of [[1, 'date', text.copyDate], [2, 'content', text.copyContent], [3, 'amount', text.copyAmount]]) {
             const cell = row.cells[index];
-            if (!cell?.matches(selector) || cell.querySelector(':scope > .mfr-copy') || !copySource(cell, amount)) continue;
+            if (!cell?.matches(`td.${kind}`)) continue;
+            const source = copySource(cell, kind === 'amount');
+            if (!source) continue;
+            if (kind === 'date') {
+                const date = isoDate(row);
+                if (!date) continue;
+                // Only the display label changes. Leave the native sort key,
+                // backing form and datepicker input in MoneyForward's format.
+                if (source.textContent !== date) source.textContent = date;
+            }
+            if (cell.querySelector(':scope > .mfr-copy')) continue;
             cell.setAttribute('data-mfr-copy', '');
             const button = control('mfr-copy', 'copy', title);
             let feedbackTimer;
             button.addEventListener('click', async event => {
                 event.stopPropagation();
                 if (!event.isTrusted) return;
-                const value = copyValue(cell, amount);
+                const value = kind === 'date' ? isoDate(row) : copyValue(cell, kind === 'amount');
                 try {
                     if (!value) throw new Error(text.copyFailed);
                     await navigator.clipboard.writeText(value);
@@ -534,7 +551,7 @@
                 if (row.hidden || getComputedStyle(row).display === 'none') continue;
                 const cell = row.cells[index];
                 const key = cell?.matches('td:not(.form-switch-td)') &&
-                    !cell.querySelector('input, button, a, select, textarea, [contenteditable]') &&
+                    !cell.querySelector('input, button:not(.mfr-copy), a, select, textarea, [contenteditable]') &&
                     !cell.hasAttribute('rowspan') && cell.colSpan === 1 && keyFor(row);
                 if (key && key === previousKey) {
                     next.set(previousCell, (next.get(previousCell) ?? 0) | 2);
@@ -626,6 +643,9 @@
             nativeEditorStarts.set(input, input.value);
         }
     });
+    document.addEventListener('change', event => {
+        if (event.target.matches?.('td.date input.v_updated_at') && event.target.closest('table') === view?.table) schedule();
+    }, true);
     document.addEventListener('focusout', event => {
         const input = event.target;
         if (!input.closest?.(TABLE) || !input.closest('td > .form')) return;
@@ -794,6 +814,10 @@
             const node = record.target;
             if (owns(node)) return false;
             if (record.type === 'attributes') return node.matches?.(`${ROW},${MEMO},td.date,td.note.calc,td.calc,th.table-sortable`);
+            if (node.matches?.('td.date > div > span') && node.closest(TABLE)) {
+                const date = isoDate(node.closest('tr'));
+                if (date && node.textContent !== date) return true;
+            }
             return [...record.addedNodes, ...record.removedNodes].some(n => !owns(n) && n.nodeType === 1 &&
                 (n.matches(`${TABLE},thead,tbody,${ROW},${MEMO},td.memo,td.content,td.amount`) || n.querySelector(TABLE) ||
                     (node.matches?.('td.content,td.amount') && node.closest(TABLE)) ||
