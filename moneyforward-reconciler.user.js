@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MoneyForward Reconciler
 // @namespace    moneyforward-reconciler
-// @version      1.3.0
+// @version      1.4.0
 // @description  Beancount reconciliation, oldest-first sorting, and account groups for MoneyForward ME.
 // @match        https://moneyforward.com/cf
 // @match        https://moneyforward.com/cf?*
@@ -43,7 +43,7 @@
     const text = {
         save: '照合済みにする', clear: '未照合に戻す', saving: 'メモを保存中',
         failed: 'メモを保存できませんでした', unknown: 'メモの保存結果を確認できません。再読み込みして確認してください。',
-        group: '日付・金融機関別にグループ化', flat: 'グループ化を解除', finishEdit: '編集中の項目を閉じてから操作してください',
+        group: 'カスタム表示に切り替え', flat: 'MoneyForwardの標準表示に戻す', finishEdit: '編集中の項目を閉じてから操作してください',
         copyDate: '日付をコピー', copyContent: '内容をコピー', copyAmount: '金額をコピー（符号なし）',
         copied: 'コピーしました', copyFailed: 'コピーできませんでした',
     };
@@ -151,6 +151,7 @@
     function isoDate(row) {
         return dateKey(row)?.replaceAll('/', '-');
     }
+    const nativeDateLabels = new WeakMap();
     function installCopy(row) {
         for (const [index, kind, title] of [[1, 'date', text.copyDate], [2, 'content', text.copyContent], [3, 'amount', text.copyAmount]]) {
             const cell = row.cells[index];
@@ -162,6 +163,10 @@
                 if (!date) continue;
                 // Only the display label changes. Leave the native sort key,
                 // backing form and datepicker input in MoneyForward's format.
+                const original = nativeDateLabels.get(source);
+                if (!original || source.textContent !== original.iso) {
+                    nativeDateLabels.set(source, { label: source.textContent, iso: date });
+                } else original.iso = date;
                 if (source.textContent !== date) source.textContent = date;
             }
             if (cell.querySelector(':scope > .mfr-copy')) continue;
@@ -185,6 +190,22 @@
                 feedbackTimer = setTimeout(() => icon(button, 'copy'), 1000);
             });
             cell.append(button);
+        }
+    }
+
+    function restoreNativeRow(row) {
+        const date = row.cells[1];
+        const source = date?.matches('td.date') && copySource(date, false);
+        const original = source && nativeDateLabels.get(source);
+        if (original) {
+            if (source.textContent === original.iso) source.textContent = original.label;
+            nativeDateLabels.delete(source);
+        }
+        row.removeAttribute('data-mfr-unreconciled');
+        for (const cell of row.querySelectorAll('td[data-mfr-memo],td[data-mfr-copy]')) {
+            cell.querySelector(':scope > .mfr-memo, :scope > .mfr-copy')?.remove();
+            cell.removeAttribute('data-mfr-memo');
+            cell.removeAttribute('data-mfr-copy');
         }
     }
 
@@ -219,6 +240,7 @@
         return state;
     }
     function paint(ed, state = stateFor(ed)) {
+        if (!customView()) return;
         const transaction = pending.get(ed.id);
         const reconciled = (transaction?.previous ?? uncertain.get(ed.id) ?? state.saved) === '*';
         ed.row.toggleAttribute('data-mfr-unreconciled', !reconciled);
@@ -235,6 +257,7 @@
         label(button, error ? `${action} — ${error}` : busy ? text.saving : action);
     }
     function installMemo(row) {
+        if (!customView()) return;
         const input = row.querySelector(MEMO);
         if (!input) return;
         const ed = editor(input);
@@ -292,18 +315,19 @@
         const ed = editor(event.target);
         if (!ed) return;
         const state = stateFor(ed);
-        if (pending.has(ed.id) || uncertain.has(ed.id) || busyUpdating(ed.id)) {
+        const passive = !customView();
+        if (!passive && (pending.has(ed.id) || uncertain.has(ed.id) || busyUpdating(ed.id))) {
             event.stopImmediatePropagation();
             ed.input.value = pending.get(ed.id)?.next ?? state.saved;
             announce(uncertain.has(ed.id) ? text.unknown : text.saving);
             return;
         }
-        const context = { ed, state, next: ed.input.value, previous: state.saved, sent: false };
+        const context = { ed, state, next: ed.input.value, previous: state.saved, sent: false, passive };
         eventContexts.set(ed.id, context);
         // A trusted event can run microtasks between capture and bubble listeners.
         setTimeout(() => {
             if (eventContexts.get(ed.id) === context) eventContexts.delete(ed.id);
-            if (context.sent || editor(ed.input)?.field !== ed.field) return;
+            if (passive || context.sent || editor(ed.input)?.field !== ed.field) return;
             // Native validation or missing handler: do not leave an unsent value in the row form.
             if (context.next !== context.previous) {
                 setMemo(ed, context.previous, false);
@@ -348,6 +372,16 @@
         const ambiguous = !confirmed && (ok || update.ambiguous || (current && current.input !== ed.input));
         if (ambiguous) uncertain.set(ed.id, previous);
         else uncertain.delete(ed.id);
+        if (context.passive) {
+            // Track a confirmed native change for when custom view is enabled
+            // again, without altering the native editor, display or spinner.
+            if (confirmed && current) {
+                stateFor(current).saved = next;
+                current.input.defaultValue = next;
+                current.field.defaultValue = next;
+            }
+            return;
+        }
         if (current) {
             const currentState = stateFor(current);
             if (confirmed) {
@@ -376,7 +410,7 @@
         for (const item of updates) item.overlap = true;
         updates.add(update);
         const convert = options.converters?.['text script'];
-        if (options.dataType === 'script' && typeof convert === 'function') {
+        if (customView() && options.dataType === 'script' && typeof convert === 'function') {
             // MoneyForward's response may rebuild or scan the entire table, not
             // just call Table.sort/filter. Keep the DOM native during evaluation.
             options.converters = { ...options.converters, 'text script': function (...args) {
@@ -395,17 +429,19 @@
             context.savedShown = [...document.querySelectorAll('.js-saved')].some(visible);
             context.savingNodes = [...document.querySelectorAll('.js-saving')].filter(visible);
             pending.set(id, context);
-            paint(context.ed, context.state);
+            if (!context.passive) paint(context.ed, context.state);
             // Native display changes optimistically. Keep the last confirmed memo visible until the response.
             queueMicrotask(() => {
-                if (pending.get(id) === context && context.ed.input.isConnected &&
+                if (!context.passive && pending.get(id) === context && context.ed.input.isConnected &&
                     context.ed.input.defaultValue === context.previous) {
                     context.ed.display.textContent = context.previous;
                 }
             });
             context.timer = setTimeout(() => {
                 update.expired = true;
+                if (pending.get(id) !== context) return;
                 uncertain.set(id, context.previous);
+                if (context.passive) return;
                 releaseSaving(context);
                 announce(text.unknown);
                 const current = currentEditor(id);
@@ -429,7 +465,8 @@
     // tbody and transaction nodes; remove the projection during native table work.
     const collator = new Intl.Collator('ja');
     let datesAscending = true;
-    let grouped = cashFlow;
+    let customEnabled = true;
+    const customView = () => customEnabled;
     let view = null;
     let selection = { column: 'date', ascending: true };
     let scheduled = false;
@@ -582,10 +619,10 @@
         if (v !== view || !v.body.isConnected || focusedEditor(v.table)) return;
         const accountHeader = headers(v.table).find(th => column(th) === 'serv');
         const validBody = [...v.body.rows].every(row => row.matches(ROW));
-        if (!grouped || !validBody || !v.order.length || accountHeader?.cellIndex !== 4 ||
+        if (!cashFlow || !customEnabled || !validBody || !v.order.length || accountHeader?.cellIndex !== 4 ||
             v.table.tBodies.length !== 1 || native.tabledata[v.table.id]?.pagesize) {
             flatten(v);
-            updateDateSpans(v);
+            updateDateSpans(v, customView());
             return;
         }
         v.accounts = identifyAccounts(v.order);
@@ -601,19 +638,27 @@
         updateDateSpans(v);
     }
     function toolbar(v) {
-        if (!cashFlow || v.tools?.nextElementSibling === v.table) return;
+        if (v.tools?.nextElementSibling === v.table) return;
         v.tools?.remove();
         const tools = document.createElement('div');
         tools.className = 'mfr-tools';
         const button = control('mfr-group-toggle', 'group', text.group);
         const paint = () => {
-            button.setAttribute('aria-pressed', String(grouped));
-            label(button, grouped ? text.flat : text.group);
+            button.setAttribute('aria-pressed', String(customEnabled));
+            label(button, customEnabled ? text.flat : text.group);
         };
         button.addEventListener('click', event => {
             event.stopPropagation();
             if (!canChangeGrouping(v)) return;
-            grouped = !grouped;
+            if ([...pending.values()].some(context => !context.update.expired)) {
+                announce(text.saving);
+                return;
+            }
+            customEnabled = !customEnabled;
+            if (customEnabled) {
+                selection = readSort(v.table) || selection;
+                if (selection.column === 'date') datesAscending = selection.ascending;
+            }
             paint();
             refresh();
         });
@@ -639,7 +684,7 @@
     const nativeTextEditor = 'td.form-switch-td > .form:not(.hide) > input:is(.v_amount, .v_content)';
     document.addEventListener('focusin', event => {
         const input = event.target;
-        if (input.matches?.(nativeTextEditor) && input.closest('table') === view?.table) {
+        if (customView() && input.matches?.(nativeTextEditor) && input.closest('table') === view?.table) {
             nativeEditorStarts.set(input, input.value);
         }
     });
@@ -652,7 +697,7 @@
         schedule();
         // The native editor closes in its change handler, so leaving the
         // original value untouched never closes it. Close that no-op case only.
-        if (!input.matches(nativeTextEditor) || !nativeEditorStarts.has(input)) return;
+        if (!customView() || !input.matches(nativeTextEditor) || !nativeEditorStarts.has(input)) return;
         const start = nativeEditorStarts.get(input);
         nativeEditorStarts.delete(input);
         if (input.value !== start) return;
@@ -682,10 +727,11 @@
     }
     let tooltipSweepScheduled = false;
     function scheduleTooltipSweep() {
-        if (tooltipSweepScheduled || !document.body.querySelector(':scope > div.tooltip.in')) return;
+        if (!customView() || tooltipSweepScheduled || !document.body.querySelector(':scope > div.tooltip.in')) return;
         tooltipSweepScheduled = true;
         requestAnimationFrame(() => {
             tooltipSweepScheduled = false;
+            if (!customView()) return;
             const table = document.querySelector(TABLE);
             if (!table) return;
             const tips = [...document.body.querySelectorAll(':scope > div.tooltip.in')].filter(isNativeTip);
@@ -782,7 +828,7 @@
         const v = view;
         const changed = syncRows(v);
         const selectedHeader = headers(table).find(th => column(th) === selection.column);
-        if (v.order.length && selectedHeader && !focusedEditor(v.table) &&
+        if (customView() && v.order.length && selectedHeader && !focusedEditor(v.table) &&
             (v.needsSort || changed || replaced || !sameSort(readSort(table), selection))) {
             v.settingSort = true;
             try { applySort(table); } finally { v.settingSort = false; }
@@ -791,8 +837,10 @@
             v.needsSort = true;
         }
         for (const row of v.order) {
-            installMemo(row);
-            installCopy(row);
+            if (customView()) {
+                installMemo(row);
+                installCopy(row);
+            } else restoreNativeRow(row);
         }
         toolbar(v);
         project(v);
@@ -814,7 +862,7 @@
             const node = record.target;
             if (owns(node)) return false;
             if (record.type === 'attributes') return node.matches?.(`${ROW},${MEMO},td.date,td.note.calc,td.calc,th.table-sortable`);
-            if (node.matches?.('td.date > div > span') && node.closest(TABLE)) {
+            if (customView() && node.matches?.('td.date > div > span') && node.closest(TABLE)) {
                 const date = isoDate(node.closest('tr'));
                 if (date && node.textContent !== date) return true;
             }

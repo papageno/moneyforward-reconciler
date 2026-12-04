@@ -36,7 +36,7 @@ function row(id, date, amount, account, memo, type = 'ordinary') {
       <td class="amount"><div><span>${amount}</span></div></td><td class="${classes}" data-original-title="${account}">${content}</td>
       <td class="lctg">${id % 2 ? '食費' : '現金'}</td><td class="mctg">分類</td>
       <td class="memo form-switch-td"><div class="noform"><span>${memo}</span><i class="icon-pencil"></i></div>
-      <div class="form hide"><input class="v_memo" name="user_asset_act[memo]" value="${memo}"></div></td>
+      <div class="form hide"><input type="text" class="v_memo" name="user_asset_act[memo]" value="${memo}"></div></td>
       <td class="calc">${type === 'transfer' ? '<i class="js-switch-transfer onchange"></i>' : ''}</td><td class="delete"></td></tr>`;
 }
 const initial = [row(1, '06', 40, '東京銀行 支店A', ' *'), row(2, '02', 90, 'あおい銀行', '*'),
@@ -368,16 +368,17 @@ try {
     assert.equal(await transferRow.locator('td.content span').evaluate(node => getComputedStyle(node).backgroundColor), 'rgb(248, 249, 249)');
     await hoverFilter.selectOption('');
     await groupToggle.click();
-    assert(await repeated(dateCell(2)));
-    assert(await repeated(dateCell(3)));
+    const customElements = page.locator('.mfr-memo,.mfr-copy,[data-mfr-unreconciled],[data-mfr-joined-before],[data-mfr-joined-after]');
+    assert.equal(await customElements.count(), 0);
+    assert.equal(await dateCell(1).locator('span').textContent(), '02');
+    assert.equal(await dateCell(3).locator('span').textContent(), '02');
     await amount.click();
-    assert(await repeated(dateCell(1)));
-    assert(!(await repeated(dateCell(3)))); // Different date between the equal dates.
-    await page.locator('#cf-detail-table th.lctg select').selectOption('/食費/');
-    assert(await repeated(dateCell(3))); // Ignore intervening filtered row.
+    assert.deepEqual(await ids(), [2, 1, 4, 3, 6, 7, 5]);
+    await hoverFilter.selectOption('/食費/');
+    assert.equal(await customElements.count(), 0);
     assert(await columnsAligned());
-    await page.locator('#cf-detail-table th.lctg select').selectOption('');
-    assert(!(await repeated(dateCell(3))));
+    await hoverFilter.selectOption('');
+    assert.equal(await customElements.count(), 0);
 
     await load('/cf');
     const groupedFixture = [row(11, '02', 70, '西銀行', '*'), row(12, '02', 20, 'あお銀行', '*'),
@@ -403,16 +404,46 @@ try {
     await date.click();
     assert.equal((await ids())[0], 15); // Date header still reverses the outer groups.
     await groupToggle.click();
-    assert.equal(await page.locator('td:not(.date):is([data-mfr-joined-before],[data-mfr-joined-after])').count(), 0);
+    assert.equal(await customElements.count(), 0);
     for (const id of [11, 13, 14, 15, 16, 17]) assert(await account(id).isVisible());
+    assert(await page.locator('#js-transaction-14 td.memo .icon-pencil').isVisible());
+    await page.locator('#js-transaction-14 td.memo').click();
+    assert(await field(14).isVisible());
+    scenarios.push([200, status]);
+    await field(14).fill('*');
+    await field(14).press('Enter');
+    await page.waitForFunction(() => document.querySelector('#js-transaction-14 .v_memo').defaultValue === '*');
+    assert.equal(await customElements.count(), 0);
+    await groupToggle.click();
+    assert.equal(await summary(14).textContent(), '*');
+    assert.equal(await memo(14).getAttribute('aria-pressed'), 'true');
+    assert.equal(await dateCell(14).locator('span').textContent(), '2026-02-02');
+    assert((await customElements.count()) > 0);
 
     await load('/accounts/show/fixture');
-    assert.equal(await groupToggle.count(), 0);
+    assert.equal(await groupToggle.count(), 1);
+    assert.equal(await groupToggle.getAttribute('aria-pressed'), 'true');
     assert.equal(await page.locator('.mfr-group').count(), 0);
     assert.match(await date.getAttribute('class'), /table-sorted-asc/);
     assert.deepEqual(await ids(), [5, 2, 3, 1, 6, 7, 4]);
     await date.click();
     assert.deepEqual(await ids(), [4, 7, 6, 1, 3, 2, 5]);
+    await dateCell(1).evaluate(cell => {
+        cell.dataset.tableSortableValue = '2026/02/03-1';
+        cell.querySelector('span').textContent = '03';
+    });
+    await page.waitForFunction(() => !!document.querySelector('td.date[data-mfr-joined-before]'));
+    assert.equal(await page.locator('td:not(.date)[data-mfr-joined-before]').count(), 0);
+    await groupToggle.click();
+    assert.equal(await groupToggle.getAttribute('aria-pressed'), 'false');
+    assert.equal(await customElements.count(), 0);
+    assert.equal(await dateCell(1).locator('span').textContent(), '03');
+    assert(await page.locator('#js-transaction-2 td.memo .icon-pencil').isVisible());
+    await groupToggle.click();
+    assert.equal(await groupToggle.getAttribute('aria-pressed'), 'true');
+    assert.equal(await dateCell(1).locator('span').textContent(), '2026-02-03');
+    assert.equal(await page.locator('td.date[data-mfr-joined-before]').count(), 1);
+    assert.equal(await page.locator('td:not(.date)[data-mfr-joined-before]').count(), 0);
     scenarios.push([200, status]);
     await memo(2).click();
     await page.waitForFunction(() => document.querySelector('#js-transaction-2').hasAttribute('data-mfr-unreconciled'));
@@ -421,7 +452,7 @@ try {
     assert.deepEqual(errors, []);
     assert(scenarios.length === 0);
     assert.deepEqual(blocked, []);
-    assert.equal(writes.length, 7);
+    assert.equal(writes.length, 8);
 
     for (const path of ['/cf', '/accounts/show/fixture']) {
         await load(path);
